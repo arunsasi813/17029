@@ -272,7 +272,12 @@ def read_excel(
     elif sheet not in book.sheet_names:
         raise SchemaError(f"{path.name} has no sheet {sheet!r}; it has {book.sheet_names}")
 
-    frame = book.parse(sheet_name=sheet, dtype=str, keep_default_na=False, na_filter=False)
+    # read_excel rather than ExcelFile.parse, which pandas 4 removes.  The open
+    # workbook is passed so the file is read once, and the sheet names above
+    # are checked against that same handle.
+    frame = pd.read_excel(
+        book, sheet_name=sheet, dtype=str, keep_default_na=False, na_filter=False
+    )
     frame.columns = [str(c).strip() for c in frame.columns]
     missing = _missing_columns(frame.columns, required)
     if missing:

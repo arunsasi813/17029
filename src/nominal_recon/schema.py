@@ -852,15 +852,12 @@ def _coerce_amount(series: pd.Series, column: Column) -> pd.Series:
             "text, or Decimal - never a binary float"
         )
 
-    if pd.api.types.is_integer_dtype(series.dtype):
-        return series.map(lambda v: None if _is_missing(v) else from_scaled(int(v), scale))
-
     def one(value: Any) -> Decimal | None:
         if _is_missing(value):
             return None
         if isinstance(value, Decimal):
             return value.quantize(exponent)
-        if isinstance(value, int) and not isinstance(value, bool):
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
             return from_scaled(int(value), scale)
         if isinstance(value, float):
             raise TypeError(
@@ -869,7 +866,16 @@ def _coerce_amount(series: pd.Series, column: Column) -> pd.Series:
             )
         return Decimal(str(value).strip()).quantize(exponent)
 
-    return series.map(one)
+    # Built explicitly as an object column rather than with Series.map, whose
+    # result dtype depends on the pandas version: on pandas 3.1 a map over a
+    # nullable Int64 column keeps the Int64 dtype, which would hand Arrow an
+    # integer column to store as decimal128.  Arrow rejects that outright on
+    # some versions and would otherwise store the scaled integer as though it
+    # were already a decimal - a hundredfold error on every amount.  The dtype
+    # is therefore stated, never inferred.
+    return pd.Series(
+        [one(value) for value in series], index=series.index, dtype=object
+    )
 
 
 def _coerce_series(series: pd.Series, column: Column) -> pd.Series:
@@ -891,7 +897,9 @@ def _coerce_series(series: pd.Series, column: Column) -> pd.Series:
     if pa.types.is_boolean(dtype):
         if pd.api.types.is_bool_dtype(series.dtype):
             return series.astype("boolean")
-        return series.map(_as_bool).astype("boolean")
+        return pd.Series(
+            [_as_bool(v) for v in series], index=series.index, dtype=object
+        ).astype("boolean")
 
     if pa.types.is_integer(dtype):
         numeric = pd.to_numeric(series, errors="coerce")
@@ -901,7 +909,11 @@ def _coerce_series(series: pd.Series, column: Column) -> pd.Series:
     if pa.types.is_floating(dtype):
         return pd.to_numeric(series, errors="coerce").astype("float64")
 
-    return series.map(lambda v: None if _is_missing(v) else str(v))
+    return pd.Series(
+        [None if _is_missing(v) else str(v) for v in series],
+        index=series.index,
+        dtype=object,
+    )
 
 
 def conform(frame: pd.DataFrame, table: Table, *, strict: bool = True) -> pd.DataFrame:

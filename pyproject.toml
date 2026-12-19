@@ -35,4 +35,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-filterwarnings = ["error::FutureWarning"]
+# A pandas deprecation is how the next version breaks this module, and the
+# Int64-to-decimal conversion that broke on pandas 3.1 was exactly that kind of
+# change arriving unannounced.  Both are errors here, so the suite fails on the
+# warning rather than a deployment failing on the removal.
+filterwarnings = [
+    "error::FutureWarning",
+    "error::DeprecationWarning",
+]
