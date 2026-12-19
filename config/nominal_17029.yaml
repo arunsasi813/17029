@@ -158,8 +158,12 @@ sources:
 # concurrent review).
 # ---------------------------------------------------------------------------
 storage:
-  root: "data"
-  raw_root: "data/raw"
+  # Paths are single quoted, which YAML reads no escape sequences in.  A
+  # Windows path in a double-quoted scalar is a string of escapes and
+  # PyYAML refuses the file outright, so use single quotes as here, or
+  # forward slashes, which Python accepts on Windows.
+  root: 'data'
+  raw_root: 'data/raw'
   compression: "zstd"
   row_group_size: 128000
 

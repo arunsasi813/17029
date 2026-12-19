@@ -45,12 +45,13 @@ def main(binary: str) -> int:
         work = Path(raw)
         config = (repo / "config" / "nominal_17029.yaml").read_text(encoding="utf-8")
         config = (
-            config.replace('root: "data"', f'root: "{(work / "data").as_posix()}"')
+            config.replace("root: 'data'", f"root: '{(work / 'data').as_posix()}'")
             .replace(
-                'raw_root: "data/raw"', f'raw_root: "{(work / "data/raw").as_posix()}"'
+                "raw_root: 'data/raw'", f"raw_root: '{(work / 'data/raw').as_posix()}'"
             )
             .replace(
-                'output_dir: "reports"', f'output_dir: "{(work / "reports").as_posix()}"'
+                'output_dir: "reports"',
+                f"output_dir: '{(work / 'reports').as_posix()}'",
             )
             .replace("cutover_period: null", 'cutover_period: "2026-08"')
         )

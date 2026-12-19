@@ -324,10 +324,16 @@ def test_the_cli_exit_code_says_whether_the_control_passed(
 ):
     """A failed control must not look like success to a scheduler."""
     config_path = tmp_path / "conf.yaml"
+    # Written with forward slashes: a native Windows path inside a
+    # double-quoted YAML scalar is a string of escape sequences, and PyYAML
+    # refuses it.  Python accepts forward slashes on Windows.
     config_path.write_text(
         Path(cfg.config_path).read_text(encoding="utf-8")
-        .replace('root: "data"', f'root: "{cfg.storage.root}"')
-        .replace('raw_root: "data/raw"', f'raw_root: "{cfg.storage.raw_root}"'),
+        .replace("root: 'data'", f"root: '{Path(cfg.storage.root).as_posix()}'")
+        .replace(
+            "raw_root: 'data/raw'",
+            f"raw_root: '{Path(cfg.storage.raw_root).as_posix()}'",
+        ),
         encoding="utf-8",
     )
     engine.intake.register(
