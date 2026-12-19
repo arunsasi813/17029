@@ -25,6 +25,8 @@ from .base import (
     first_text,
     coverage_from,
     dominant_month,
+    dominant_period,
+    resolve_coverage,
     month_of,
     money_column,
     parse_amounts,
@@ -64,6 +66,7 @@ def parse(
     cfg,
     source_file_id: str,
     generation: str = "Official",
+    coverage_month: str | None = None,
     **_: Any,
 ) -> ParseResult:
     frame, preamble = read_delimited(path, SEP, REQUIRED)
@@ -155,6 +158,22 @@ def parse(
     accepted = out.loc[~out["source_row"].isin(rejected_rows)].reset_index(drop=True)
 
     start, end = coverage_from(gl_dates)
+
+    # Section 13: *"generation is validated on the posting period, not the
+    # invoice date"*.  The Financial Period is what the file states its posting
+    # period to be, so it decides the month the file is filed under; the GL
+    # Date is a fallback for a file that states none.  Filing by GL Date would
+    # put a 31-JUL posting that belongs to period AUG-26 under July, where the
+    # August run would never find it - and the OF file is the control, so that
+    # row would simply be absent from the tie.
+    stated_period = dominant_period(periods)
+    gl_month = dominant_month(gl_dates)
+    observed = stated_period or gl_month
+    month, provenance, declared_clash = resolve_coverage(observed, coverage_month)
+    period_clash = (
+        gl_month if stated_period and gl_month and gl_month != stated_period else None
+    )
+
     return ParseResult(
         source_type="OF",
         frame=accepted,
@@ -167,9 +186,15 @@ def parse(
             "journal_column": journal_column,
             "categories": sorted({c for c in text(frame, "Category") if c}),
             "batch_sources": sorted({b for b in text(frame, "Batch Source") if b}),
+            "coverage_provenance": provenance,
+            "coverage_declared_month": declared_clash,
+            # Reported, not resolved: a GL Date month that differs from the
+            # stated Financial Period is normal at a period boundary, and
+            # which one a reviewer expected is worth seeing.
+            "coverage_gl_month": period_clash,
         },
         observed_row_count=rows,
         observed_coverage_start=start,
         observed_coverage_end=end,
-        coverage_month=dominant_month(gl_dates) or (periods[0] if periods else None),
+        coverage_month=month,
     )

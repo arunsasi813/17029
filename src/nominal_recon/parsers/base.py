@@ -471,6 +471,21 @@ def coverage_from(dates: Iterable[date | None]) -> tuple[date | None, date | Non
     return (min(present), max(present)) if present else (None, None)
 
 
+def dominant_period(periods: Iterable[str | None]) -> str | None:
+    """The financial period most rows state, as the file's own coverage.
+
+    The same count-and-pick as :func:`dominant_month`, over periods a file
+    states outright rather than months inferred from dates.
+    """
+    stated = [str(p) for p in periods if p]
+    if not stated:
+        return None
+    counts: dict[str, int] = {}
+    for period in stated:
+        counts[period] = counts.get(period, 0) + 1
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
 def dominant_month(dates: Iterable[date | None]) -> str | None:
     """The month most rows fall in, used as a file's primary coverage month."""
     months = [month_of(d) for d in dates if d is not None]

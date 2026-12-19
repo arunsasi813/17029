@@ -453,6 +453,22 @@ class Intake:
                     },
                 )
             )
+        gl_month = result.metadata.get("coverage_gl_month")
+        if gl_month:
+            findings.append(
+                self._finding(
+                    "COVERAGE_MISMATCH",
+                    "the month of the file's posting dates differs from the financial "
+                    "period its rows state; the stated period is used, because "
+                    "generation is validated on the posting period",
+                    source_file_id=registration.source_file_id,
+                    detail={
+                        "stated_period": result.coverage_month,
+                        "posting_date_month": gl_month,
+                    },
+                )
+            )
+
         clash = result.metadata.get("coverage_declared_month")
         if clash:
             findings.append(
