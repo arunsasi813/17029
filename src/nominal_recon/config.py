@@ -1,8 +1,29 @@
-"""Configuration model for the nominal 17029 reconciliation.
+"""Configuration for Project 17029.
 
-The engine is driven entirely by a YAML file so that a new feed, a new
-subnominal or a changed tolerance never needs a code change.  See
-``config/nominal_17029.yaml`` for the shipped configuration.
+Everything the engine does is driven from YAML so that a new feed, a changed
+threshold or a new subnominal never needs a code change.
+
+Safe defaults
+-------------
+Specification section 22 gives a safe design for every decision Finance has
+not yet closed, and this module encodes those defaults rather than guessing a
+permissive one:
+
+``auto_offset_enabled``        ``False`` - *"disable production auto-offset
+                               until signed off"*.
+``cross_month_ccd_enabled``    ``False`` - *"no unsupported automatic
+                               combination"*.
+``receivables_enabled``        ``False`` - Receivables is not in the supplied
+                               M692 append and is enabled only after scope,
+                               signs and allocation are validated.
+``corrections_enabled``        ``False`` - *"until defined, disable"*.
+``auto_offset_horizon``        ``new_lines_only`` - a generation run's
+                               auto-clear touches only newly generated lines.
+``release_tolerance_aed``      ``0`` and not configurable - the AED 0.01 offset
+                               level is **not** a release tolerance.
+
+Credit subnominals are listed and configured but never routed through the
+Exception engine (rule CRD-01).
 """
 
 from __future__ import annotations
@@ -10,51 +31,213 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
+
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
-Side = Literal["gl", "source"]
-Cardinality = Literal["one_to_one", "one_to_many", "many_to_many"]
+from .money import DEFAULT_ROUNDING, ROUNDING_MODES, SCALE_AED, parse_decimal, to_scaled
+from .reasons import SEVERITIES, REGISTER
 
 DEFAULT_CONFIG_PATH = Path("config/nominal_17029.yaml")
 
+SubnominalType = Literal["Exception", "Credit"]
+SOURCE_TYPES = (
+    "OF",
+    "SLP3209",
+    "CCD4009",
+    "IT_EXCHANGE",
+    "FX_RATE",
+    "RECEIVABLES",
+    "OPENING",
+    "CLOSING",
+)
+GENERATIONS = ("Official", "Interim")
+
+#: Source classes that may never clear without approval (section 5).
+APPROVAL_SOURCE_TYPES = ("MANUAL_INVOICE", "SPREADSHEET", "RECEIVABLES")
+
 
 class ConfigError(ValueError):
-    """Raised when the configuration cannot be used."""
+    """The configuration cannot be used as given."""
+
+
+def _aed(value: Any, *, field_name: str) -> int:
+    """Parse an AED threshold into a scaled integer, never a float."""
+    parsed = parse_decimal(value, field=field_name)
+    if parsed is None:
+        raise ConfigError(f"{field_name} must be an amount, got {value!r}")
+    return to_scaled(parsed, SCALE_AED)
 
 
 # --------------------------------------------------------------------------
 
 
 @dataclass
-class Tolerances:
-    """Money and timing tolerances.
+class Subnominal:
+    """One subnominal and its approved account mapping."""
 
-    ``amount_abs`` is applied per document match, ``subnominal_abs`` to a
-    whole subnominal balance.  ``amount_pct`` (0-1) widens the document
-    tolerance for large values; the effective tolerance is the greater of the
-    two.
-    """
+    code: str
+    name: str = ""
+    type: SubnominalType = "Exception"
+    active: bool = True
+    owner: str = ""
+    rule_profile: str = "m692_legacy"
+    #: Exact source account codes that map here. Section 3 replaces the legacy
+    #: substring account filter with an exact mapping.
+    account_codes: list[str] = field(default_factory=list)
+    #: How OF writes this subnominal, e.g. "M692".
+    of_code: str | None = None
+    #: Alternative support spelling, e.g. "17029-692".
+    support_code: str | None = None
+    cutover_period: str | None = None
+    subnominal_tolerance_aed: str | None = None
 
-    amount_abs: float = 0.01
-    amount_pct: float = 0.0
-    subnominal_abs: float = 1.00
-    date_window_days: int = 5
+    def __post_init__(self) -> None:
+        if self.type not in ("Exception", "Credit"):
+            raise ConfigError(f"subnominal {self.code}: type must be Exception or Credit")
+        if self.of_code is None:
+            self.of_code = self.code
 
-    def document_tolerance(self, magnitude: float) -> float:
-        return max(self.amount_abs, abs(magnitude) * self.amount_pct)
+    @property
+    def is_exception(self) -> bool:
+        return self.type == "Exception"
+
+    @property
+    def processable(self) -> bool:
+        """Only an active Exception subnominal may be generated or released."""
+        return self.is_exception and self.active
+
+    @property
+    def aliases(self) -> list[str]:
+        values = [self.code, self.of_code, self.support_code]
+        return [v for v in values if v]
+
+
+@dataclass
+class Thresholds:
+    """Offset levels and their versions."""
+
+    #: Section 5: AED 0.01 is the stated generation offset level.
+    auto_offset_aed: str = "0.01"
+    #: Section 11.1 open: inclusive of the level, or strictly below it.
+    auto_offset_inclusive: bool = True
+    #: Section 22 safe default: propose, never commit, until Finance signs off.
+    auto_offset_enabled: bool = False
+    #: Section 22: a run's auto-clear sees only its own newly generated lines.
+    auto_offset_horizon: Literal["new_lines_only", "all_open"] = "new_lines_only"
+    #: Section 5: the manual limit effective at the time of clearing.
+    manual_limit_aed: str = "0.00"
+    manual_limit_version: str = "unset"
+    #: Section 5 open: whether manual clearing may mix Sale and Refund.
+    manual_allows_mixed_class: bool = False
+    #: Section 5 open: whether a cross-document manual offset is permitted.
+    manual_allows_cross_document: bool = True
+    version: str = "v1"
+
+    @property
+    def auto_offset_aed_scaled(self) -> int:
+        return _aed(self.auto_offset_aed, field_name="thresholds.auto_offset_aed")
+
+    @property
+    def manual_limit_aed_scaled(self) -> int:
+        return _aed(self.manual_limit_aed, field_name="thresholds.manual_limit_aed")
+
+    def within_auto_offset(self, residual_scaled: int) -> bool:
+        limit = self.auto_offset_aed_scaled
+        magnitude = abs(int(residual_scaled))
+        return magnitude <= limit if self.auto_offset_inclusive else magnitude < limit
+
+    def within_manual_limit(self, residual_scaled: int) -> bool:
+        return abs(int(residual_scaled)) <= self.manual_limit_aed_scaled
+
+
+@dataclass
+class CcdPolicy:
+    """How the official CCD archive is searched (sections 4 and 15)."""
+
+    priority: list[str] = field(
+        default_factory=lambda: ["current", "previous", "next", "older"]
+    )
+    older_order: Literal["newest_first", "oldest_first"] = "newest_first"
+    older_limit_months: int = 24
+    #: Section 22 safe default: no automatic cross-month combination.
+    cross_month_enabled: bool = False
+    #: Section 15: which month anchors the first lookup.
+    search_anchor: Literal["of_period", "invoice_month"] = "of_period"
+    #: Section 4.1: the expected shape of a raw CCD invoice reference.
+    invoice_ref_pattern: str = r"^(?P<serial>\d+)/(?P<y1>\d{2})-(?P<y2>\d{2})$"
+    invoice_ref_suffix: str = "R"
+    #: Section 15: the approved business identity for duplicate detection.
+    business_key_fields: list[str] = field(
+        default_factory=lambda: [
+            "carrier",
+            "document",
+            "invoice_ref_of_format",
+            "billing_currency",
+            "billed_raw",
+            "payment_ref",
+        ]
+    )
+
+    def __post_init__(self) -> None:
+        allowed = {"current", "previous", "next", "older"}
+        unknown = set(self.priority) - allowed
+        if unknown:
+            raise ConfigError(f"ccd.priority has unknown stage(s) {sorted(unknown)}")
+
+
+@dataclass
+class ReleasePolicy:
+    """What may and may not be released (sections 2.5, 2.6 and 11.2)."""
+
+    #: Section 11.2 open: whether unresolved ticket detail blocks a release.
+    unresolved_documents: Literal["warn", "block"] = "warn"
+    #: Section 14 stage 3: no OF rows is not proof of a zero month.
+    allow_zero_activity_release: bool = False
+    #: Section 22: corrections to a released month need an approved workflow.
+    corrections_enabled: bool = False
+    require_closing_control: bool = False
+
+    @property
+    def release_tolerance_aed_scaled(self) -> int:
+        """Always zero.
+
+        Section 2.5: *"The AED 0.01 offset rule is not a permission to release
+        an OF generation variance."*  This is a property, not a setting, so no
+        configuration can introduce a release tolerance by accident.
+        """
+        return 0
+
+
+@dataclass
+class SourceSlot:
+    """One configured input slot."""
+
+    name: str
+    source_type: str
+    generation: str = "Official"
+    path: str | None = None
+    required: bool = True
+    sheet: str | None = None
+    read_options: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.source_type not in SOURCE_TYPES:
+            raise ConfigError(
+                f"source {self.name}: source_type must be one of {SOURCE_TYPES}"
+            )
+        if self.generation not in GENERATIONS:
+            raise ConfigError(f"source {self.name}: generation must be one of {GENERATIONS}")
 
 
 @dataclass
 class StorageConfig:
-    """Where the Parquet backend lives and how it is written."""
-
     root: str = "data"
+    raw_root: str = "data/raw"
     compression: str = "zstd"
     row_group_size: int = 128_000
-    retain_runs: int | None = None
 
     @property
     def root_path(self) -> Path:
@@ -62,209 +245,246 @@ class StorageConfig:
 
 
 @dataclass
-class SourceConfig:
-    """One input feed.
-
-    ``column_map`` maps canonical column -> source column name.  Anything the
-    source does not carry is left null, except for required canonical columns,
-    which must either be mapped or supplied through ``constants`` /
-    ``derive``.
-    """
-
-    name: str
-    side: Side
-    format: str = "csv"
-    path: str | None = None
-    system: str | None = None
-    column_map: dict[str, str] = field(default_factory=dict)
-    constants: dict[str, Any] = field(default_factory=dict)
-    read_options: dict[str, Any] = field(default_factory=dict)
-    sign: Literal["as_is", "invert"] = "as_is"
-    amount_from_debit_credit: dict[str, str] | None = None
-    filters: dict[str, Any] = field(default_factory=dict)
-    subnominal_from: str | None = None
-    subnominal_regex: str | None = None
-    reference_fallbacks: list[str] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if self.side not in ("gl", "source"):
-            raise ConfigError(f"source {self.name!r}: side must be 'gl' or 'source'")
-        if self.format not in ("csv", "parquet", "excel", "tsv"):
-            raise ConfigError(f"source {self.name!r}: unsupported format {self.format!r}")
-
-
-@dataclass
-class SubnominalConfig:
-    """Reference data for one subnominal."""
-
-    code: str
-    name: str = ""
-    owner: str = ""
-    tolerance: float | None = None
-    active: bool = True
-    expect_zero: bool = False
-
-
-@dataclass
-class MatchStage:
-    """One pass of the document matching engine.
-
-    Stages run in order.  Each stage only looks at entries still unmatched.
-    """
-
-    name: str
-    keys: list[str]
-    cardinality: Cardinality = "one_to_one"
-    amount_tolerance: float | None = None
-    date_window_days: int | None = None
-    require_same_period: bool = False
-    allow_any_amount: bool = False
-    enabled: bool = True
-    description: str = ""
-
-    def __post_init__(self) -> None:
-        if self.cardinality not in ("one_to_one", "one_to_many", "many_to_many"):
-            raise ConfigError(f"stage {self.name!r}: bad cardinality {self.cardinality!r}")
-        if not self.keys:
-            raise ConfigError(f"stage {self.name!r}: at least one key is required")
-        if self.allow_any_amount and self.amount_tolerance is not None:
-            raise ConfigError(
-                f"stage {self.name!r}: allow_any_amount and amount_tolerance are mutually "
-                "exclusive"
-            )
-        if self.allow_any_amount and "amount_minor" in self.keys:
-            raise ConfigError(
-                f"stage {self.name!r}: allow_any_amount cannot be combined with an "
-                "amount_minor key"
-            )
-
-
-@dataclass
-class MatchingConfig:
-    stages: list[MatchStage] = field(default_factory=list)
-    reference_strip_chars: str = " -/.,:;#*"
-    reference_strip_leading_zeros: bool = True
-    reference_uppercase: bool = True
-    reference_min_length: int = 3
-
-    @property
-    def active_stages(self) -> list[MatchStage]:
-        return [s for s in self.stages if s.enabled]
-
-
-@dataclass
-class AgingConfig:
-    buckets: list[int] = field(default_factory=lambda: [30, 60, 90, 180])
-    high_severity_days: int = 90
-    high_severity_amount: float = 10_000.0
-
-
-@dataclass
 class ReportingConfig:
     output_dir: str = "reports"
     write_excel: bool = True
     write_csv: bool = True
-    top_breaks: int = 100
+    top_rows: int = 200
 
 
 @dataclass
 class ReconConfig:
-    """The whole configuration for one nominal."""
+    """The whole configuration for nominal 17029."""
 
-    nominal: str
+    nominal: str = "17029"
     nominal_name: str = ""
-    base_currency: str = "GBP"
-    gl_label: str = "General Ledger"
-    source_label: str = "Sub-ledger"
-    tolerances: Tolerances = field(default_factory=Tolerances)
+    base_currency: str = "AED"
+    #: Section 5: the local business date the actual offset date is derived in.
+    timezone: str = "Asia/Dubai"
+    #: Section 11.1 open: rounding mode, stamped on every run.
+    rounding_mode: str = DEFAULT_ROUNDING
+    rule_version: str = "v1"
+    subnominals: list[Subnominal] = field(default_factory=list)
+    thresholds: Thresholds = field(default_factory=Thresholds)
+    ccd: CcdPolicy = field(default_factory=CcdPolicy)
+    release: ReleasePolicy = field(default_factory=ReleasePolicy)
+    sources: list[SourceSlot] = field(default_factory=list)
     storage: StorageConfig = field(default_factory=StorageConfig)
-    sources: list[SourceConfig] = field(default_factory=list)
-    subnominals: list[SubnominalConfig] = field(default_factory=list)
-    matching: MatchingConfig = field(default_factory=MatchingConfig)
-    aging: AgingConfig = field(default_factory=AgingConfig)
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
+    #: Section 3: Receivables stays off until scope and allocation are validated.
+    receivables_enabled: bool = False
+    #: Section 16: severity is configurable, with the register's safe defaults.
+    severity_overrides: dict[str, str] = field(default_factory=dict)
     config_path: str | None = None
 
     # -- lookups ---------------------------------------------------------
-    def source(self, name: str) -> SourceConfig:
-        for s in self.sources:
-            if s.name == name:
-                return s
-        raise ConfigError(f"no source named {name!r}")
-
-    def sources_for(self, side: Side) -> list[SourceConfig]:
-        return [s for s in self.sources if s.side == side]
-
     @property
-    def subnominal_index(self) -> dict[str, SubnominalConfig]:
+    def subnominal_index(self) -> dict[str, Subnominal]:
         return {s.code: s for s in self.subnominals}
 
-    def subnominal_tolerance(self, code: str) -> float:
-        sub = self.subnominal_index.get(code)
-        if sub is not None and sub.tolerance is not None:
-            return float(sub.tolerance)
-        return float(self.tolerances.subnominal_abs)
+    def subnominal(self, code: str) -> Subnominal:
+        try:
+            return self.subnominal_index[code]
+        except KeyError as exc:
+            raise ConfigError(f"no subnominal {code!r} in the approved mapping") from exc
 
-    def label(self, side: Side) -> str:
-        return self.gl_label if side == "gl" else self.source_label
+    @property
+    def exception_subnominals(self) -> list[Subnominal]:
+        return [s for s in self.subnominals if s.is_exception]
+
+    @property
+    def processable_subnominals(self) -> list[Subnominal]:
+        return [s for s in self.subnominals if s.processable]
+
+    @property
+    def alias_map(self) -> dict[str, str]:
+        """Every accepted spelling of a subnominal, mapped to its code.
+
+        Section 18: OF ``M692`` and support ``17029-692`` resolve to the same
+        subnominal only through this explicit mapping.
+        """
+        mapping: dict[str, str] = {}
+        for sub in self.subnominals:
+            for alias in sub.aliases:
+                key = alias.strip().upper()
+                if key in mapping and mapping[key] != sub.code:
+                    raise ConfigError(
+                        f"alias {alias!r} maps to both {mapping[key]} and {sub.code}"
+                    )
+                mapping[key] = sub.code
+        return mapping
+
+    @property
+    def account_map(self) -> dict[str, str]:
+        """Exact source account code to subnominal; never a substring match."""
+        mapping: dict[str, str] = {}
+        for sub in self.subnominals:
+            for account in sub.account_codes:
+                key = str(account).strip().upper()
+                if key in mapping and mapping[key] != sub.code:
+                    raise ConfigError(
+                        f"account {account!r} maps to both {mapping[key]} and {sub.code}"
+                    )
+                mapping[key] = sub.code
+        return mapping
+
+    def resolve_subnominal(self, raw: Any) -> str | None:
+        """Map a raw subnominal spelling to an approved code, or ``None``."""
+        if raw is None:
+            return None
+        return self.alias_map.get(str(raw).strip().upper())
+
+    def resolve_account(self, raw: Any) -> str | None:
+        """Map an exact source account code to an approved subnominal."""
+        if raw is None:
+            return None
+        return self.account_map.get(str(raw).strip().upper())
+
+    def source(self, name: str) -> SourceSlot:
+        for slot in self.sources:
+            if slot.name == name:
+                return slot
+        raise ConfigError(f"no source slot named {name!r}")
+
+    def sources_of(self, source_type: str, generation: str | None = None) -> list[SourceSlot]:
+        return [
+            s
+            for s in self.sources
+            if s.source_type == source_type and (generation is None or s.generation == generation)
+        ]
 
     # -- integrity -------------------------------------------------------
     def validate(self) -> list[str]:
-        """Return a list of problems; empty means the config is usable."""
         problems: list[str] = []
         if not self.nominal:
             problems.append("nominal must be set")
-        if not self.sources_for("gl"):
-            problems.append("at least one source with side 'gl' is required")
-        if not self.sources_for("source"):
-            problems.append("at least one source with side 'source' is required")
-        if not self.matching.active_stages:
-            problems.append("at least one enabled matching stage is required")
-        names = [s.name for s in self.sources]
-        dupes = {n for n in names if names.count(n) > 1}
-        if dupes:
-            problems.append(f"duplicate source names: {sorted(dupes)}")
+        if self.rounding_mode not in ROUNDING_MODES:
+            problems.append(
+                f"rounding_mode must be one of {sorted(ROUNDING_MODES)}, got {self.rounding_mode!r}"
+            )
+        if not self.subnominals:
+            problems.append("at least one subnominal must be configured")
+
         codes = [s.code for s in self.subnominals]
-        dupes = {c for c in codes if codes.count(c) > 1}
-        if dupes:
-            problems.append(f"duplicate subnominal codes: {sorted(dupes)}")
-        allowed_keys = {
-            "subnominal",
-            "match_ref",
-            "amount_minor",
-            "abs_amount_minor",
-            "document_number",
-            "period",
-            "fiscal_year",
-            "currency",
-            "counterparty",
-            "company_code",
-            "document_type",
-            "posting_date",
-        }
-        for stage in self.matching.stages:
-            bad = set(stage.keys) - allowed_keys
-            if bad:
-                problems.append(f"stage {stage.name!r}: unsupported keys {sorted(bad)}")
+        duplicates = {c for c in codes if codes.count(c) > 1}
+        if duplicates:
+            problems.append(f"duplicate subnominal codes: {sorted(duplicates)}")
+        try:
+            self.alias_map
+        except ConfigError as exc:
+            problems.append(str(exc))
+        try:
+            self.account_map
+        except ConfigError as exc:
+            problems.append(str(exc))
+
+        for code, severity in self.severity_overrides.items():
+            if code not in REGISTER:
+                problems.append(f"severity override for unknown reason code {code!r}")
+            elif severity not in SEVERITIES:
+                problems.append(f"severity for {code} must be one of {SEVERITIES}")
+
+        for required in ("OF",):
+            if not self.sources_of(required, "Official"):
+                problems.append(f"an Official {required} source slot is required")
+
+        try:
+            if self.thresholds.auto_offset_aed_scaled < 0:
+                problems.append("thresholds.auto_offset_aed must not be negative")
+            if self.thresholds.manual_limit_aed_scaled < 0:
+                problems.append("thresholds.manual_limit_aed must not be negative")
+        except ConfigError as exc:
+            problems.append(str(exc))
+
+        if self.thresholds.auto_offset_enabled and self.thresholds.manual_limit_version == "unset":
+            problems.append(
+                "auto_offset_enabled requires an approved threshold version; "
+                "section 22 keeps automatic clearing disabled until it is signed off"
+            )
         return problems
 
     def require_valid(self) -> None:
         problems = self.validate()
         if problems:
-            raise ConfigError(
-                "invalid configuration:\n  - " + "\n  - ".join(problems)
-            )
+            raise ConfigError("invalid configuration:\n  - " + "\n  - ".join(problems))
 
-    # -- serialisation ---------------------------------------------------
+    # -- provenance -------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d.pop("config_path", None)
-        return d
+        payload = asdict(self)
+        payload.pop("config_path", None)
+        return payload
 
     @property
     def fingerprint(self) -> str:
         payload = json.dumps(self.to_dict(), sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    @property
+    def policy_version(self) -> str:
+        payload = json.dumps(
+            {
+                "thresholds": asdict(self.thresholds),
+                "ccd": asdict(self.ccd),
+                "release": asdict(self.release),
+                "rounding": self.rounding_mode,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+    def open_decisions(self) -> list[dict[str, str]]:
+        """What is still running on a safe default rather than a Finance decision."""
+        items = []
+        if not self.thresholds.auto_offset_enabled:
+            items.append(
+                {
+                    "decision": "AED 0.01 offset level and rounding stage",
+                    "spec": "11.1 / 22",
+                    "state": "Automatic clearing is DISABLED; groups are proposed only.",
+                }
+            )
+        if self.thresholds.manual_limit_version == "unset":
+            items.append(
+                {
+                    "decision": "Manual offset limit and administration",
+                    "spec": "5 / 22",
+                    "state": "Manual limit is 0.00 with no approved version, so manual "
+                    "clearing beyond an exact net of zero is refused.",
+                }
+            )
+        if not self.ccd.cross_month_enabled:
+            items.append(
+                {
+                    "decision": "Multi-month partial CCD matching",
+                    "spec": "4.4 / 22",
+                    "state": "Cross-month combination is DISABLED; partials stay open.",
+                }
+            )
+        if not self.receivables_enabled:
+            items.append(
+                {
+                    "decision": "Receivables scope, signs and allocation",
+                    "spec": "3 / 22",
+                    "state": "Receivables is parsed and stored but contributes nothing.",
+                }
+            )
+        if not self.release.corrections_enabled:
+            items.append(
+                {
+                    "decision": "Correction and reopen authority",
+                    "spec": "22",
+                    "state": "Reversal and released-month correction are DISABLED.",
+                }
+            )
+        items.append(
+            {
+                "decision": "Unresolved ticket detail at release",
+                "spec": "11.2",
+                "state": f"Treated as {self.release.unresolved_documents.upper()}.",
+            }
+        )
+        return items
 
 
 # --------------------------------------------------------------------------
@@ -277,15 +497,42 @@ def _build(cls, data: Any):
         return cls()
     if not isinstance(data, dict):
         raise ConfigError(f"expected a mapping for {cls.__name__}, got {type(data).__name__}")
-    known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+    known = set(cls.__dataclass_fields__)
     unknown = set(data) - known
     if unknown:
         raise ConfigError(f"{cls.__name__}: unknown key(s) {sorted(unknown)}")
     return cls(**data)
 
 
+def from_dict(raw: dict[str, Any], *, config_path: str | None = None) -> ReconConfig:
+    raw = dict(raw)
+    unknown = set(raw) - set(ReconConfig.__dataclass_fields__)
+    if unknown:
+        raise ConfigError(f"unknown top level key(s) {sorted(unknown)}")
+
+    cfg = ReconConfig(
+        nominal=str(raw.get("nominal", "17029")),
+        nominal_name=raw.get("nominal_name", "") or "",
+        base_currency=raw.get("base_currency", "AED"),
+        timezone=raw.get("timezone", "Asia/Dubai"),
+        rounding_mode=raw.get("rounding_mode", DEFAULT_ROUNDING),
+        rule_version=str(raw.get("rule_version", "v1")),
+        subnominals=[_build(Subnominal, s) for s in raw.get("subnominals") or []],
+        thresholds=_build(Thresholds, raw.get("thresholds")),
+        ccd=_build(CcdPolicy, raw.get("ccd")),
+        release=_build(ReleasePolicy, raw.get("release")),
+        sources=[_build(SourceSlot, s) for s in raw.get("sources") or []],
+        storage=_build(StorageConfig, raw.get("storage")),
+        reporting=_build(ReportingConfig, raw.get("reporting")),
+        receivables_enabled=bool(raw.get("receivables_enabled", False)),
+        severity_overrides=dict(raw.get("severity_overrides") or {}),
+        config_path=config_path,
+    )
+    cfg.require_valid()
+    return cfg
+
+
 def load_config(path: str | Path | None = None) -> ReconConfig:
-    """Load and validate a configuration file."""
     path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
     if not path.exists():
         raise ConfigError(f"configuration file not found: {path}")
@@ -294,74 +541,3 @@ def load_config(path: str | Path | None = None) -> ReconConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: top level of the configuration must be a mapping")
     return from_dict(raw, config_path=str(path))
-
-
-def from_dict(raw: dict[str, Any], *, config_path: str | None = None) -> ReconConfig:
-    """Build a :class:`ReconConfig` from a plain mapping."""
-    raw = dict(raw)
-    known_top = set(ReconConfig.__dataclass_fields__)
-    unknown = set(raw) - known_top
-    if unknown:
-        raise ConfigError(f"unknown top level key(s) {sorted(unknown)}")
-
-    cfg = ReconConfig(
-        nominal=str(raw.get("nominal", "")),
-        nominal_name=raw.get("nominal_name", "") or "",
-        base_currency=raw.get("base_currency", "GBP"),
-        gl_label=raw.get("gl_label", "General Ledger"),
-        source_label=raw.get("source_label", "Sub-ledger"),
-        tolerances=_build(Tolerances, raw.get("tolerances")),
-        storage=_build(StorageConfig, raw.get("storage")),
-        sources=[_build(SourceConfig, s) for s in raw.get("sources") or []],
-        subnominals=[_build(SubnominalConfig, s) for s in raw.get("subnominals") or []],
-        aging=_build(AgingConfig, raw.get("aging")),
-        reporting=_build(ReportingConfig, raw.get("reporting")),
-        config_path=config_path,
-    )
-
-    matching_raw = dict(raw.get("matching") or {})
-    stages_raw = matching_raw.pop("stages", None) or []
-    matching = _build(MatchingConfig, matching_raw)
-    matching.stages = [_build(MatchStage, s) for s in stages_raw]
-    cfg.matching = matching
-
-    cfg.require_valid()
-    return cfg
-
-
-def default_matching_stages() -> list[MatchStage]:
-    """The out-of-the-box matching ladder, strictest first."""
-    return [
-        MatchStage(
-            name="exact_ref_amount",
-            keys=["subnominal", "match_ref", "amount_minor"],
-            cardinality="one_to_one",
-            amount_tolerance=0.0,
-            description="Same subnominal, same reference, identical amount.",
-        ),
-        MatchStage(
-            name="ref_amount_tolerance",
-            keys=["subnominal", "match_ref"],
-            cardinality="one_to_one",
-            description="Same reference, amount within tolerance.",
-        ),
-        MatchStage(
-            name="document_amount",
-            keys=["subnominal", "document_number", "amount_minor"],
-            cardinality="one_to_one",
-            description="Same document number and amount where references differ.",
-        ),
-        MatchStage(
-            name="ref_group_net",
-            keys=["subnominal", "match_ref"],
-            cardinality="many_to_many",
-            description="Many-to-many net off against a shared reference.",
-        ),
-        MatchStage(
-            name="amount_date_window",
-            keys=["subnominal", "amount_minor"],
-            cardinality="one_to_one",
-            date_window_days=5,
-            description="No usable reference: equal amount inside the date window.",
-        ),
-    ]

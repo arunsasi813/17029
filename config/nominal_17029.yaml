@@ -1,176 +1,163 @@
-# ---------------------------------------------------------------------------
-# Reconciliation configuration for nominal 17029
+# ===========================================================================
+# Project 17029 - reconciliation configuration
 #
-# Everything the engine does is driven from this file: feeds, subnominal
-# reference data, tolerances and the matching ladder.  Re-point `sources[].path`
-# and `sources[].column_map` at your real extracts and nothing else needs to
-# change.
-# ---------------------------------------------------------------------------
+# Every policy the engine applies is declared here, and every value that the
+# specification leaves open is declared with its *safe* default (section 22),
+# so that nothing is enabled by silence.  Turning one on is a deliberate,
+# recorded act.
+#
+# Read `open_decisions()` on the loaded configuration for the list of
+# behaviours currently running on a safe default.
+# ===========================================================================
 
 nominal: "17029"
-nominal_name: "Payroll control account"
-base_currency: "GBP"
-gl_label: "General Ledger"
-source_label: "Payroll sub-ledger"
+nominal_name: "Nominal 17029 exception and credit control"
+base_currency: "AED"
+timezone: "Asia/Dubai"
 
+# Section 9: fixed-point decimal throughout; half-up at the point of
+# rounding, applied once.
+rounding_mode: "half_up"
+rule_version: "v1"
+
+# ---------------------------------------------------------------------------
+# Subnominals (sections 2.1 and 3)
+#
+# `type` is Exception or Credit.  Only the Exception workflow is defined, so a
+# Credit subnominal is listed and reported but never routed through the
+# Exception engine (rule CRD-01).
+#
+# `account_codes` is an *exact* mapping. Section 3 replaces the legacy
+# substring account filter, which silently swept in neighbouring accounts.
+# ---------------------------------------------------------------------------
+subnominals:
+  - code: "M692"
+    name: "Exception pool - business validation"
+    type: "Exception"
+    active: true
+    of_code: "M692"
+    support_code: "17029-692"
+    rule_profile: "m692_legacy"
+    cutover_period: null        # set to the period the opening pool is struck at
+    account_codes:
+      - "17029692"
+    # subnominal_tolerance_aed is deliberately unset: the monthly tie is exact.
+
+# ---------------------------------------------------------------------------
+# Offset levels (sections 5 and 11.1)
+# ---------------------------------------------------------------------------
+thresholds:
+  auto_offset_aed: "0.01"
+  auto_offset_inclusive: true       # open: inclusive of 0.01, or strictly below
+  auto_offset_enabled: false        # safe default: propose, never commit
+  auto_offset_horizon: "new_lines_only"
+  manual_limit_aed: "0.00"
+  manual_limit_version: "unset"     # the effective limit has not been supplied
+  manual_allows_mixed_class: false  # open: Sale against Refund is not assumed
+  manual_allows_cross_document: true
+  version: "v1"
+
+# ---------------------------------------------------------------------------
+# CCD invoice ladder (sections 4, 15 and 22)
+# ---------------------------------------------------------------------------
+ccd:
+  priority: ["current", "previous", "next", "older"]
+  older_order: "newest_first"
+  older_limit_months: 24
+  cross_month_enabled: false        # safe default: no automatic combination
+  search_anchor: "of_period"
+  # Section 4.1: 395099/26-27 -> 3950992627R. Only this shape is accepted;
+  # characters are not stripped broadly.
+  invoice_ref_pattern: '^(?P<serial>\d+)/(?P<y1>\d{2})-(?P<y2>\d{2})$'
+  invoice_ref_suffix: "R"
+  business_key_fields:
+    - "carrier"
+    - "document"
+    - "invoice_ref_of_format"
+    - "billing_currency"
+    - "billed_raw"
+    - "payment_ref"
+
+# ---------------------------------------------------------------------------
+# Release policy (sections 2.5, 2.6, 11.2 and 14)
+#
+# There is no release tolerance to configure: it is permanently zero.
+# ---------------------------------------------------------------------------
+release:
+  unresolved_documents: "warn"      # open: warn or block
+  allow_zero_activity_release: false
+  corrections_enabled: false
+  require_closing_control: false
+
+# ---------------------------------------------------------------------------
+# Input slots (section 13).  Point `path` at the real extract for a run; a
+# slot with no path is simply absent, and a required absent slot is reported
+# as FILE_REQUIRED rather than treated as an empty month.
+# ---------------------------------------------------------------------------
+sources:
+  - name: "of"
+    source_type: "OF"
+    generation: "Official"
+    required: true
+    path: null
+  - name: "slp3209"
+    source_type: "SLP3209"
+    generation: "Official"
+    required: true
+    path: null
+  - name: "ccd4009"
+    source_type: "CCD4009"
+    generation: "Official"
+    required: true
+    path: null
+  - name: "it_exchange"
+    source_type: "IT_EXCHANGE"
+    generation: "Official"
+    required: false
+    path: null
+  - name: "fx_rates"
+    source_type: "FX_RATE"
+    generation: "Official"
+    required: false
+    path: null
+    sheet: null
+  - name: "receivables"
+    source_type: "RECEIVABLES"
+    generation: "Interim"
+    required: false
+    path: null
+  - name: "opening"
+    source_type: "OPENING"
+    generation: "Official"
+    required: false
+    path: null
+  - name: "closing"
+    source_type: "CLOSING"
+    generation: "Official"
+    required: false
+    path: null
+
+# ---------------------------------------------------------------------------
+# Storage.  All backend data is Parquet (see storage.py on what that means for
+# concurrent review).
+# ---------------------------------------------------------------------------
 storage:
-  root: "data"          # every backend table is Parquet under here
+  root: "data"
+  raw_root: "data/raw"
   compression: "zstd"
   row_group_size: 128000
-  retain_runs: 24       # keep the 24 most recent runs, prune the rest
-
-tolerances:
-  amount_abs: 0.01      # per document match, in base currency
-  amount_pct: 0.0       # widen for large values, e.g. 0.0001 = 1bp
-  subnominal_abs: 1.00  # per subnominal balance
-  date_window_days: 5   # default posting-date window for date-based stages
-
-aging:
-  buckets: [30, 60, 90, 180]
-  high_severity_days: 90
-  high_severity_amount: 10000.0
 
 reporting:
   output_dir: "reports"
   write_excel: true
   write_csv: true
-  top_breaks: 100
+  top_rows: 200
 
-# ---------------------------------------------------------------------------
-# Source feeds.  `side: gl` is the ledger, `side: source` is what it is
-# reconciled against.  Several feeds may share a side.
-# ---------------------------------------------------------------------------
-sources:
-  - name: "gl_17029"
-    side: "gl"
-    system: "General Ledger"
-    format: "csv"
-    path: "inbox/gl/*.csv"
-    column_map:
-      company_code: "CompanyCode"
-      nominal: "GLAccount"
-      subnominal: "SubAccount"
-      document_number: "DocNo"
-      document_line: "LineNo"
-      document_type: "DocType"
-      document_date: "DocDate"
-      posting_date: "PostingDate"
-      period: "Period"
-      currency: "Currency"
-      reference: "Reference"
-      description: "Narrative"
-      counterparty: "Partner"
-    amount_from_debit_credit:
-      debit: "DebitAmount"
-      credit: "CreditAmount"
-    reference_fallbacks: ["document_number"]
-    filters:
-      nominal_in: ["17029"]
-      exclude_zero_amounts: true
+# Section 3: Receivables is not referenced in the supplied M692 append. It is
+# parsed and stored, but contributes nothing to generation until scope, signs
+# and allocation have been validated.
+receivables_enabled: false
 
-  - name: "payroll_feed"
-    side: "source"
-    system: "Payroll sub-ledger"
-    format: "csv"
-    path: "inbox/subledger/*.csv"
-    sign: "as_is"       # use "invert" when the feed is held as the contra
-    column_map:
-      company_code: "entity"
-      nominal: "nominal"
-      subnominal: "sub_nominal"
-      document_number: "source_doc"
-      document_line: "line"
-      document_date: "doc_date"
-      posting_date: "value_date"
-      currency: "ccy"
-      amount: "amount"
-      reference: "our_ref"
-      description: "description"
-      counterparty: "counterparty"
-    reference_fallbacks: ["document_number"]
-    filters:
-      nominal_in: ["17029"]
-      exclude_zero_amounts: true
-
-# ---------------------------------------------------------------------------
-# Subnominal reference data.  Drives names, ownership and per-subnominal
-# tolerance, and lets the engine flag postings to subnominals it does not know.
-# ---------------------------------------------------------------------------
-subnominals:
-  - code: "17029.100"
-    name: "Salaries clearing"
-    owner: "Payroll Accounting"
-  - code: "17029.200"
-    name: "Pension clearing"
-    owner: "Payroll Accounting"
-  - code: "17029.300"
-    name: "PAYE and NI clearing"
-    owner: "Tax Reporting"
-    tolerance: 0.50
-  - code: "17029.400"
-    name: "Employee expenses clearing"
-    owner: "Accounts Payable"
-  - code: "17029.900"
-    name: "Unallocated payroll suspense"
-    owner: "Financial Control"
-    expect_zero: true
-  - code: "17029.950"
-    name: "Legacy payroll clearing (closed)"
-    owner: "Financial Control"
-    active: false
-
-# ---------------------------------------------------------------------------
-# Matching ladder, strictest first.  A line is explained by the tightest rule
-# that fits it; later stages only see what earlier ones left behind.
-#
-# Available keys: subnominal, match_ref, amount_minor, abs_amount_minor,
-# document_number, period, fiscal_year, currency, counterparty, company_code,
-# document_type, posting_date.
-# ---------------------------------------------------------------------------
-matching:
-  reference_strip_chars: " -/.,:;#*"
-  reference_strip_leading_zeros: true
-  reference_uppercase: true
-  reference_min_length: 3
-  stages:
-    - name: "exact_ref_amount"
-      keys: ["subnominal", "match_ref", "amount_minor"]
-      cardinality: "one_to_one"
-      amount_tolerance: 0.0
-      description: "Same subnominal, same reference, identical amount."
-
-    - name: "ref_amount_tolerance"
-      keys: ["subnominal", "match_ref"]
-      cardinality: "one_to_one"
-      description: "Same reference, amount inside tolerance."
-
-    - name: "document_amount"
-      keys: ["subnominal", "document_number", "amount_minor"]
-      cardinality: "one_to_one"
-      description: "Same document number and amount where references differ."
-
-    - name: "ref_group_net"
-      keys: ["subnominal", "match_ref"]
-      cardinality: "many_to_many"
-      description: "A reference bucket that nets off across both sides."
-
-    - name: "counterparty_amount_window"
-      keys: ["subnominal", "counterparty", "amount_minor"]
-      cardinality: "one_to_one"
-      date_window_days: 5
-      description: "No usable reference: same counterparty and amount, close dates."
-
-    - name: "amount_date_window"
-      keys: ["subnominal", "amount_minor"]
-      cardinality: "one_to_one"
-      date_window_days: 3
-      description: "Last resort: identical amount within a tight date window."
-
-    # Pairs the two sides up on reference whatever the amounts say, so a genuine
-    # disagreement is reported once as an amount difference rather than twice as
-    # a pair of one sided items.  Keep this last: it never suppresses a break.
-    - name: "ref_amount_difference"
-      keys: ["subnominal", "match_ref"]
-      cardinality: "one_to_one"
-      allow_any_amount: true
-      description: "Same reference on both sides, amounts disagree: raise one amount difference."
+# Section 16: severity may be tuned per deployment. An empty map keeps the
+# registered defaults.
+severity_overrides: {}
