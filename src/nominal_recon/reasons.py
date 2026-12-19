@@ -191,6 +191,14 @@ _REGISTER: tuple[Reason, ...] = (
         extension=True,
     ),
     Reason(
+        "RUN_FAILED",
+        "The run stopped on an unexpected error and produced no draft.",
+        BLOCK,
+        "Read the recorded error, fix the cause and recompute; nothing was "
+        "published, so no figure changed.",
+        extension=True,
+    ),
+    Reason(
         "UPLOAD_UNSAFE",
         "The upload failed a safety control: size, extension, archive or macro.",
         BLOCK,

@@ -12,15 +12,17 @@ A missing amount shows as ``Not supplied``.  It is never shown as ``AED
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import numpy as np
 import pandas as pd
 
 from .config import ReconConfig
 from .engine import CycleResult
 from .generation import GenerationResult
-from .money import SCALE_AED, format_amount, from_scaled
+from .money import SCALE_AED, format_amount, from_scaled, parse_decimal, to_scaled
 from .reasons import describe_register
 from .release import RunningPosition
 from .storage import ParquetStore
@@ -59,17 +61,58 @@ class ReportSet:
 
 
 def aed(value: Any) -> str:
-    """An AED figure for display, or ``Not supplied`` when it is missing."""
+    """An AED figure for display, or ``Not supplied`` when it is missing.
+
+    Money reaches a report in two forms: as the int64 the engine carries,
+    scaled by :data:`SCALE_AED`, and as the ``Decimal`` a Parquet read returns.
+    Both are accepted and each is rendered as itself.  A binary float is
+    refused rather than displayed, because by the time one reaches a report it
+    has already lost the exactness the figure is supposed to have.
+    """
     if value is None:
         return format_amount(None)
-    if isinstance(value, int):
-        return format_amount(from_scaled(value, SCALE_AED))
     try:
         if pd.isna(value):
             return format_amount(None)
     except (TypeError, ValueError):
         pass
-    return format_amount(value)
+    if isinstance(value, bool):
+        raise TypeError("a boolean is not an amount")
+    if isinstance(value, Decimal):
+        # Already a decimal amount: scale it to the display exponent without
+        # dividing it a second time.
+        return format_amount(to_scaled(value, SCALE_AED), SCALE_AED)
+    if isinstance(value, (int, np.integer)):
+        return format_amount(int(value), SCALE_AED)
+    if isinstance(value, float):
+        raise TypeError(
+            f"{value!r} is a binary float; an amount reaches a report as a scaled "
+            "int64 or a Decimal, never as a float"
+        )
+    return format_amount(to_scaled(parse_decimal(str(value)), SCALE_AED), SCALE_AED)
+
+
+def _excel_safe(frame: pd.DataFrame) -> pd.DataFrame:
+    """A copy of ``frame`` that Excel will accept.
+
+    Every timestamp in this module is UTC-aware, and Excel has no way to hold a
+    zone: openpyxl refuses an aware datetime outright.  Dropping the zone would
+    print a UTC instant as if it were local, so the stamp is written as ISO 8601
+    text with its offset intact.  A Decimal is likewise written as text, so an
+    exact amount is not converted to the binary float a spreadsheet cell holds.
+    """
+    out = frame.copy()
+    for name in out.columns:
+        column = out[name]
+        if isinstance(column.dtype, pd.DatetimeTZDtype):
+            out[name] = column.map(
+                lambda v: "" if pd.isna(v) else v.isoformat(timespec="seconds")
+            )
+        elif column.dtype == object:
+            out[name] = column.map(
+                lambda v: str(v) if isinstance(v, Decimal) else v
+            )
+    return out
 
 
 def _amount_columns(frame: pd.DataFrame, columns: Iterable[str]) -> pd.DataFrame:
@@ -378,9 +421,9 @@ class Reporter:
                         frame = reports.sheets[sheet]
                         if frame.empty:
                             frame = pd.DataFrame({"note": ["No rows"]})
-                        frame.head(self.cfg.reporting.top_rows).to_excel(
-                            writer, sheet_name=sheet[:31], index=False
-                        )
+                        _excel_safe(
+                            frame.head(self.cfg.reporting.top_rows)
+                        ).to_excel(writer, sheet_name=sheet[:31], index=False)
                 paths.append(path)
             except ImportError:  # pragma: no cover - openpyxl is an extra
                 pass

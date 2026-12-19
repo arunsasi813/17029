@@ -26,7 +26,7 @@ from .config import ReconConfig, load_config
 from .generation import GenerationResult, Generator
 from .intake import Intake, Registration
 from .offsets import OffsetEngine, Proposal
-from .reasons import Finding, blocking
+from .reasons import Finding, blocking, make
 from .release import ReleaseManager, ReleaseResult, RunningPosition
 from .storage import ParquetStore
 from .tagging import TagRunResult, Tagger
@@ -239,8 +239,22 @@ class Engine:
                     subnominal.code, period, release=release, authorised=authorised
                 )
             except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+                # The failure is a finding like any other, so it reaches the
+                # findings report rather than living only in a free-text field
+                # a reader of that report would never see.
                 failed = CycleResult(subnominal_id=subnominal.code, period=period)
                 failed.stopped_at = f"failed: {type(exc).__name__}: {exc}"
+                failed.findings.append(
+                    make(
+                        "RUN_FAILED",
+                        f"{subnominal.code} {period} stopped on "
+                        f"{type(exc).__name__}: {exc}",
+                        overrides=self.cfg.severity_overrides,
+                        subnominal=subnominal.code,
+                        period=period,
+                        detail={"error_type": type(exc).__name__},
+                    )
+                )
                 out[subnominal.code] = failed
         return out
 
