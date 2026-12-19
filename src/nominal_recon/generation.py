@@ -469,9 +469,9 @@ class Generator:
         findings: list[Finding] = []
         rows: list[dict[str, Any]] = []
         for record in frame.to_dict("records"):
-            document = record.get("document")
+            document = _text(record.get("document"))
             codes: list[str] = []
-            if not document:
+            if document is None:
                 # Section 13: an invalid or blank middle segment gets a reason,
                 # not a made-up ticket. The money stays; the ticket does not.
                 codes.append("DOCUMENT_MISSING")
@@ -487,7 +487,7 @@ class Generator:
                     carrier=record.get("carrier"),
                     document=document,
                     document_origin="Other Reference middle segment",
-                    raw_class=record.get("sale_refund_raw") or OTHERS,
+                    raw_class=_text(record.get("sale_refund_raw")) or OTHERS,
                     entered_amount=record.get("charged_amount"),
                     entered_currency=record.get("transaction_currency"),
                     generated_aed=record.get("default_amount"),
@@ -526,7 +526,7 @@ class Generator:
                 carrier=record.get("carrier"),
                 document=record.get("document"),
                 document_origin="DOCNUM",
-                raw_class=record.get("sale_refund_raw") or OTHERS,
+                raw_class=_text(record.get("sale_refund_raw")) or OTHERS,
                 # The legacy append adds EXCAMT alongside Amount in Default
                 # Currency, so it is carried as AED. Its currency basis is not
                 # stated in the extract and is recorded as an assumption.
@@ -603,7 +603,7 @@ class Generator:
                 if valuation.finding is not None:
                     findings.append(valuation.finding)
                     codes.append(valuation.finding.code)
-                if not record.get("document"):
+                if _text(record.get("document")) is None:
                     codes.append("DOCUMENT_MISSING")
                 rows.append(
                     self._line(
@@ -617,7 +617,7 @@ class Generator:
                         carrier=record.get("carrier"),
                         document=record.get("document"),
                         document_origin="Document Number",
-                        raw_class=record.get("sale_refund_raw") or OTHERS,
+                        raw_class=_text(record.get("sale_refund_raw")) or OTHERS,
                         billed_amount=record.get("billed_signed"),
                         billing_currency=record.get("billing_currency"),
                         charge_amount=record.get("charge_signed"),
@@ -711,7 +711,7 @@ class Generator:
                     # ticket allocation. None is recorded, never inferred.
                     document=None,
                     document_origin=None,
-                    raw_class=record.get("category") or MANUAL_INVOICE,
+                    raw_class=_text(record.get("category")) or MANUAL_INVOICE,
                     entered_amount=record.get("entered_amount"),
                     entered_currency=record.get("entered_currency"),
                     generated_aed=record.get("accounted_aed"),
@@ -725,8 +725,8 @@ class Generator:
             )
 
         for record in of.loc[is_spreadsheet].to_dict("records"):
-            rc = record.get("rc") if policy.spreadsheet_document_from_rc else None
-            codes = [] if rc else ["DOCUMENT_MISSING"]
+            rc = _text(record.get("rc")) if policy.spreadsheet_document_from_rc else None
+            codes = [] if rc is not None else ["DOCUMENT_MISSING"]
             rows.append(
                 self._line(
                     run,
@@ -738,7 +738,7 @@ class Generator:
                     source_row=record["source_row"],
                     document=rc,
                     document_origin="Reconciliation Code (unvalidated as a ticket)",
-                    raw_class=record.get("batch_source") or SPREADSHEET,
+                    raw_class=_text(record.get("batch_source")) or SPREADSHEET,
                     entered_amount=record.get("entered_amount"),
                     entered_currency=record.get("entered_currency"),
                     generated_aed=record.get("accounted_aed"),
@@ -794,7 +794,9 @@ class Generator:
             "carrier": None,
             "document": None,
             "document_origin": None,
-            "raw_class": str(raw_class),
+            # Required by the schema: where a source carries no label at all,
+            # the honest raw value is the same "Others" the class normalises to.
+            "raw_class": _text(raw_class) or OTHERS,
             "normalised_class": normalised,
             "approval_required": (
                 source_type in self.cfg.of_derived.approval_required_sources
@@ -823,6 +825,8 @@ class Generator:
             "ingested_at": utc_now(),
         }
         line.update({k: v for k, v in rest.items() if k in line})
+        for field_name in _TEXT_FIELDS:
+            line[field_name] = _text(line[field_name])
         return line
 
     # ------------------------------------------------------------------
@@ -927,12 +931,52 @@ def normalise_class(raw: Any, amount_scaled: int | None, source_type: str) -> st
     """
     if source_type in (MANUAL_INVOICE, SPREADSHEET):
         return OTHERS
-    token = "" if raw is None else str(raw).strip().lower()
+    token = (_text(raw) or "").lower()
     if token in _SALE:
         return "Sale"
     if token in _REFUND:
         return "Refund"
     return OTHERS
+
+
+#: The text columns of a generated line.  Every one is normalised on the way
+#: out of :meth:`Generator._line`, so a null that arrived from Parquet as
+#: ``NaN`` is stored as a null and not as the string ``"nan"``.
+_TEXT_FIELDS = (
+    "carrier",
+    "document",
+    "document_origin",
+    "rc",
+    "cost_centre",
+    "of_line_id",
+    "of_journal_doc",
+    "invoice_ref",
+    "invoice_match_id",
+    "entered_currency",
+    "charge_currency",
+    "billing_currency",
+    "fx_rate_record_id",
+)
+
+
+def _text(value: Any) -> str | None:
+    """A stripped string, or None where there is no value.
+
+    A null read back from Parquet arrives as ``NaN``, and ``NaN`` is truthy:
+    ``if not document`` is False for a missing document, ``x or DEFAULT`` keeps
+    the ``NaN``, and ``str(x)`` yields the literal ``"nan"``.  Every text field
+    that reaches a decision or a stored row passes through here, so a blank
+    source value stays blank instead of becoming a usable-looking ticket.
+    """
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return text or None
 
 
 def _upper(value: Any) -> str:

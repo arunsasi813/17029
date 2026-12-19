@@ -425,7 +425,44 @@ def _unresolved(
     # Cross-month accumulation, only under the approved rule. Every eligible
     # line from every searched rung is taken together: this is still a
     # determined set, not a subset chosen because it adds up.
-    all_rows = [r for _, _, rows, _ in partials for r in rows]
+    #
+    # The business key is collapsed across the whole accumulated set, not only
+    # within each month.  A mirrored or re-cut monthly extract can carry the
+    # same business row in two files, and adding both would double a real
+    # payment - the duplication section 15 says to guard against.  The rung
+    # order decides which occurrence is kept, so the earliest-searched month
+    # keeps the row and the later repeat is reported.
+    all_rows = []
+    repeated: list[dict] = []
+    seen_keys: set[str] = set()
+    for _, _, rows, _ in partials:
+        for row in rows:
+            identity = row.get("business_key")
+            if identity and identity in seen_keys:
+                repeated.append(row)
+                continue
+            if identity:
+                seen_keys.add(identity)
+            all_rows.append(row)
+    if repeated:
+        decision.duplicate_line_ids.extend(str(r["ccd_line_id"]) for r in repeated)
+        decision.findings.append(
+            _finding(
+                cfg,
+                "DUPLICATE_BUSINESS_ROW",
+                f"{len(repeated)} line(s) repeat an approved business key in another "
+                "searched month and were counted once in the cross-month set",
+                invoice,
+                subnominal,
+                period,
+                {
+                    "collapsed": len(repeated),
+                    "months": "|".join(
+                        sorted({str(r["coverage_month"]) for r in repeated})
+                    ),
+                },
+            )
+        )
     months = sorted({str(r["coverage_month"]) for r in all_rows})
     total = sum_scaled(r.get("billed_signed") for r in all_rows)
 

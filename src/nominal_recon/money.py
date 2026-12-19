@@ -109,6 +109,51 @@ PLAIN = NumberFormat()
 _ALLOWED = re.compile(r"^[+-]?\d*(?:\.\d*)?$")
 
 
+def _canonicalise(token: str, fmt: NumberFormat) -> str:
+    """Validate separator placement, then return the token with a "." point.
+
+    Stripping a thousands separator wherever it appears is how ``1,23`` quietly
+    becomes ``123`` - a hundredfold error on an accounting figure, from a
+    source that writes a decimal comma.  Section 13 says not to guess the
+    locale, so a separator that is not where the declared format puts it is a
+    rejection, not something to remove.
+    """
+    sign = ""
+    if token[:1] in "+-":
+        sign, token = token[0], token[1:]
+
+    decimal_sep = fmt.decimal_sep
+    thousands_sep = fmt.thousands_sep
+
+    if token.count(decimal_sep) > 1:
+        raise ValueError(f"more than one decimal separator {decimal_sep!r}")
+    whole, _, fraction = token.partition(decimal_sep)
+
+    if thousands_sep:
+        if thousands_sep in fraction:
+            raise ValueError(
+                f"a thousands separator {thousands_sep!r} after the decimal separator"
+            )
+        if thousands_sep in whole:
+            groups = whole.split(thousands_sep)
+            head, rest = groups[0], groups[1:]
+            if not (1 <= len(head) <= 3) or any(len(g) != 3 for g in rest):
+                raise ValueError(
+                    f"thousands separator {thousands_sep!r} is not in a group of three; "
+                    f"if {decimal_sep!r} is not this source's decimal separator, declare "
+                    "the format it uses"
+                )
+            whole = "".join(groups)
+
+    if not whole.isdigit() and whole != "":
+        raise ValueError("not a valid fixed-point amount")
+    if not fraction.isdigit() and fraction != "":
+        raise ValueError("not a valid fixed-point amount")
+
+    joined = whole if fraction == "" and decimal_sep not in token else f"{whole}.{fraction}"
+    return f"{sign}{joined}"
+
+
 def parse_decimal(
     value: Any,
     fmt: NumberFormat = PLAIN,
@@ -148,11 +193,12 @@ def parse_decimal(
         negative = negative or token.endswith("-")
         token = token[:-1].strip()
 
-    if fmt.thousands_sep:
-        token = token.replace(fmt.thousands_sep, "")
-    if fmt.decimal_sep != ".":
-        token = token.replace(fmt.decimal_sep, ".")
     token = token.replace(" ", "")
+    try:
+        token = _canonicalise(token, fmt)
+    except ValueError as exc:
+        where = f" in {field}" if field else ""
+        raise AmountError(value, f"{exc}{where}") from None
 
     if not token or not _ALLOWED.match(token) or token in {"+", "-", ".", "+.", "-."}:
         where = f" in {field}" if field else ""

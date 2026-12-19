@@ -183,6 +183,7 @@ def parse(
             "accounts": sorted({a for a in account_raw if a}),
         },
         observed_row_count=rows,
+        excluded_row_count=int((is_excluded & ~out["source_row"].isin(rejected_rows)).sum()),
         observed_coverage_start=start,
         observed_coverage_end=end,
         coverage_month=coverage_month,

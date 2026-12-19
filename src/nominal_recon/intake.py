@@ -85,6 +85,8 @@ class Registration:
     observed_row_count: int = 0
     accepted_row_count: int = 0
     rejected_row_count: int = 0
+    reject_record_count: int = 0
+    excluded_row_count: int = 0
     supersedes_file_id: str | None = None
     duplicate_of: str | None = None
     held_against: str | None = None
@@ -112,6 +114,8 @@ class Registration:
             "observed": self.observed_row_count,
             "accepted": self.accepted_row_count,
             "rejected": self.rejected_row_count,
+            "reject_reasons": self.reject_record_count,
+            "excluded": self.excluded_row_count,
             "duplicate_of": self.duplicate_of,
             "held_against": self.held_against,
             "reasons": sorted({f.code for f in self.findings}),
@@ -263,6 +267,8 @@ class Intake:
         registration.observed_row_count = result.observed_row_count
         registration.accepted_row_count = result.accepted_row_count
         registration.rejected_row_count = result.rejected_row_count
+        registration.reject_record_count = result.reject_record_count
+        registration.excluded_row_count = result.excluded_row_count
 
         registration.findings.extend(
             self._coverage_findings(
@@ -510,6 +516,8 @@ class Intake:
             "observed_row_count": registration.observed_row_count,
             "accepted_row_count": registration.accepted_row_count,
             "rejected_row_count": registration.rejected_row_count,
+            "reject_record_count": registration.reject_record_count,
+            "excluded_row_count": registration.excluded_row_count,
             "supersedes_file_id": registration.supersedes_file_id,
             "uploaded_by": self.actor,
             "uploaded_at": utc_now(),

@@ -45,6 +45,11 @@ class ParseResult:
     preamble: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     observed_row_count: int = 0
+    #: Rows deliberately left out of the append by a documented rule, rather
+    #: than rejected: section 3 excludes two JV sources from the M692 append.
+    #: They are counted so that a manifest reconciles - observed equals
+    #: accepted plus rejected plus excluded - instead of rows vanishing.
+    excluded_row_count: int = 0
     declared_row_count: int | None = None
     observed_coverage_start: date | None = None
     observed_coverage_end: date | None = None
@@ -64,6 +69,19 @@ class ParseResult:
 
     @property
     def rejected_row_count(self) -> int:
+        """How many source ROWS were rejected, not how many reasons were raised.
+
+        One row can fail several checks - an unparseable figure in both the
+        accounted and the entered column raises two reasons - and counting the
+        reasons would break the control that accepted plus rejected equals
+        observed.  A reviewer reconciling a file against its manifest counts
+        rows, so this counts rows; the reasons are counted separately.
+        """
+        return len({r.get("source_row") for r in self.rejects})
+
+    @property
+    def reject_record_count(self) -> int:
+        """How many reasons were raised across those rows."""
         return len(self.rejects)
 
 
