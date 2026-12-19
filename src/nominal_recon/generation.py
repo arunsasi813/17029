@@ -344,7 +344,10 @@ class Generator:
         """
         tables = ("processing_run", "document_line", "invoice_match", "finding")
         with self.store.transaction(tables):
-            self.store.write("processing_run", pd.DataFrame([self._run_row(result, actor)]))
+            self.store.write(
+                "processing_run",
+                sch.rows_to_frame([self._run_row(result, actor)], sch.PROCESSING_RUN),
+            )
             if not result.lines.empty:
                 self.store.write(
                     "document_line", result.lines, mode="replace_partitions"
@@ -359,7 +362,7 @@ class Generator:
                 for d in result.invoice_decisions
             ]
             if decisions:
-                frame = pd.DataFrame(decisions)
+                frame = sch.rows_to_frame(decisions, sch.INVOICE_MATCH)
                 frame["ingested_at"] = utc_now()
                 self.store.write("invoice_match", frame, mode="replace_partitions")
             if result.findings:
@@ -418,7 +421,7 @@ class Generator:
                     "created_at": stamp,
                 }
             )
-        return pd.DataFrame(rows)
+        return sch.rows_to_frame(rows, sch.DOCUMENT_LINE)
 
     # ------------------------------------------------------------------
     # Eligibility
@@ -516,7 +519,7 @@ class Generator:
         findings.extend(
             self._document_findings(rows, subnominal.code, period, SLP)
         )
-        return pd.DataFrame(rows), findings
+        return sch.rows_to_frame(rows, sch.DOCUMENT_LINE), findings
 
     # ------------------------------------------------------------------
     # Branch: IT exchange
@@ -554,7 +557,7 @@ class Generator:
             )
             for record in frame.to_dict("records")
         ]
-        return pd.DataFrame(rows), self._document_findings(
+        return sch.rows_to_frame(rows, sch.DOCUMENT_LINE), self._document_findings(
             rows, subnominal.code, period, IT_EXCHANGE
         )
 
@@ -648,7 +651,7 @@ class Generator:
                     )
                 )
 
-        frame = pd.DataFrame(rows) if rows else sch.empty_frame(sch.DOCUMENT_LINE)
+        frame = sch.rows_to_frame(rows, sch.DOCUMENT_LINE)
         findings.extend(self._document_findings(rows, subnominal.code, period, CCD))
         return frame, decisions, findings
 
@@ -768,7 +771,7 @@ class Generator:
                 )
             )
 
-        frame = pd.DataFrame(rows) if rows else sch.empty_frame(sch.DOCUMENT_LINE)
+        frame = sch.rows_to_frame(rows, sch.DOCUMENT_LINE)
         for branch in (MANUAL_INVOICE, SPREADSHEET):
             findings.extend(
                 self._document_findings(

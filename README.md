@@ -195,7 +195,7 @@ proposal has exactly one current row, whatever its status.
 pytest
 ```
 
-244 tests. Among them the eighteen acceptance scenarios of specification
+248 tests. Among them the eighteen acceptance scenarios of specification
 section 20, in `tests/test_acceptance.py`, each named for the scenario it
 covers.
 
@@ -228,7 +228,7 @@ src/nominal_recon/
   engine.py                 The nine-stage cycle
   report.py                 Thirteen review and control reports
   cli.py                    The command line
-tests/                      244 tests, including T01-T18
+tests/                      248 tests, including T01-T18
 ```
 
 ## Scope

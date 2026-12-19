@@ -22,8 +22,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping, Sequence
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 
@@ -935,6 +936,41 @@ def to_arrow(frame: pd.DataFrame, table: Table, *, strict: bool = True) -> pa.Ta
 
 def empty_frame(table: Table) -> pd.DataFrame:
     return table.arrow_schema.empty_table().to_pandas()
+
+
+def rows_to_frame(rows: Sequence[Mapping[str, Any]], table: Table) -> pd.DataFrame:
+    """Build a frame from row dicts with the monetary columns typed.
+
+    ``pd.DataFrame(rows)`` infers a column's type from its values, and a
+    monetary column holding a mix of scaled integers and ``None`` - a released
+    month with both a CCD line, which has a billed amount, and an SLP line,
+    which has none - infers as ``float64``.  Every such amount would then be a
+    binary float, which the schema rightly refuses, so the write fails on the
+    ordinary case rather than the unusual one.  Declaring the monetary columns
+    as nullable ``Int64`` up front keeps the integers exact and the nulls null.
+    """
+    if not rows:
+        return empty_frame(table)
+    records = list(rows)
+    frame = pd.DataFrame(records)
+    for column in table.columns:
+        if column.name not in frame.columns or not pa.types.is_decimal(column.dtype):
+            continue
+        # Read the ORIGINAL values, not the column pandas has already inferred:
+        # by the time a mixed int-and-None column reaches the frame it is
+        # float64 and the integers it held are no longer integers.
+        original = [record.get(column.name) for record in records]
+        present = [v for v in original if not _is_missing(v)]
+        if not present:
+            frame[column.name] = pd.array([None] * len(records), dtype="Int64")
+        elif all(
+            isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+            for v in present
+        ):
+            frame[column.name] = pd.array(
+                [None if _is_missing(v) else int(v) for v in original], dtype="Int64"
+            )
+    return frame
 
 
 def to_scaled(frame: pd.DataFrame, table: Table, columns: Iterable[str] | None = None) -> pd.DataFrame:

@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from . import schema as sch
 from .config import ReconConfig
 from .intake import utc_now
 from .money import SCALE_AED, from_scaled, sum_scaled
@@ -682,7 +683,9 @@ class OffsetEngine:
             proposal.status = "Committed"
             row = proposal.as_row(self.cfg)
             row.update({"decided_by": approver or actor, "decided_at": stamp})
-            self.store.write("offset_proposal", pd.DataFrame([row]))
+            self.store.write(
+                "offset_proposal", sch.rows_to_frame([row], sch.OFFSET_PROPOSAL)
+            )
 
         return CommitResult(
             reco_id=reco_id,
@@ -845,7 +848,7 @@ class OffsetEngine:
         """
         if not rows:
             return 0
-        incoming = pd.DataFrame(rows)
+        incoming = sch.rows_to_frame(rows, sch.OFFSET_PROPOSAL)
         subnominals = sorted({str(v) for v in incoming["subnominal_id"]})
         for subnominal_id in subnominals:
             mine = incoming.loc[incoming["subnominal_id"] == subnominal_id]

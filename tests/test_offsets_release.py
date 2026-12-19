@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 
 from nominal_recon.offsets import (
+    APPROVAL_REQUIRED,
     AUTO_ELIGIBLE,
     BLOCKED,
     NotAuthorisedError,
@@ -236,6 +237,35 @@ def test_a_rejected_proposal_is_recorded_with_its_reason(engine, cfg):
     assert stored.iloc[0]["decided_by"] == "reviewer"
     pool = engine.store.read("exception_line", scaled=True)
     assert set(pool["status"]) == {"OPEN"}           # nothing moved
+
+
+def test_two_slp_lines_of_opposite_sign_are_opposite_classes(engine, fixtures, cfg):
+    """A consequence worth stating: PAX Level2 derives Sale or Refund from the
+    sign, so two opposite-signed SLP lines on one document are always opposite
+    classes - and section 5 never auto-clears a Sale against a Refund.  An
+    automatic offset of an SLP pair therefore cannot arise."""
+    cfg.thresholds.auto_offset_enabled = True
+    engine.intake.register(
+        fixtures.of("of.txt", [of_row("100.00"), of_row("-99.99")]),
+        source_type="OF", declared_coverage_start=AUG_START,
+    )
+    engine.intake.register(
+        fixtures.slp("slp.txt", [
+            ["R1", "26-27", "PAX Level2", "176/TKT2001/26-27", "17029692", "CC",
+             "RC", "AED", "100.00", "100.00", "15-AUG-2026"],
+            ["R2", "26-27", "PAX Level2", "176/TKT2001/26-27", "17029692", "CC",
+             "RC", "AED", "-99.99", "-99.99", "16-AUG-2026"],
+        ]),
+        source_type="SLP3209", declared_coverage_start=AUG_START,
+    )
+    engine.releases.release(
+        engine.generator.generate("M692", AUG), actor="finance.lead", authorised=True
+    )
+    pool = engine.store.read("exception_line", scaled=True)
+    assert sorted(pool["normalised_class"]) == ["Refund", "Sale"]
+    proposal = OffsetEngine(engine.store, cfg).propose("M692")[0]
+    assert proposal.residual_scaled == 1
+    assert proposal.route == APPROVAL_REQUIRED       # never automatic
 
 
 # -- Exchange Impact, section 5 -------------------------------------------

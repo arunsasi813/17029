@@ -267,6 +267,44 @@ def test_a_rollback_restores_a_table_that_did_not_exist_before(store: ParquetSto
 
 
 # --------------------------------------------------------------------------
+# Building frames from row dicts
+# --------------------------------------------------------------------------
+
+
+def test_a_money_column_mixing_amounts_and_nulls_stays_exact():
+    """The ordinary case: a released month holding both a CCD line, which has a
+    billed amount, and an SLP line, which has none.  pd.DataFrame would infer
+    float64 for that column and every amount in it would become a binary
+    float."""
+    rows = [
+        {"billed_amount": None, "generated_aed": -50_000},
+        {"billed_amount": 60_000_000, "generated_aed": 23_623},
+    ]
+    frame = sch.rows_to_frame(rows, sch.DOCUMENT_LINE)
+    assert str(frame["billed_amount"].dtype) == "Int64"
+    assert frame["billed_amount"].tolist() == [pd.NA, 60_000_000]
+    assert frame.loc[0, "billed_amount"] is pd.NA        # missing, not 0
+
+
+def test_a_money_column_of_nothing_but_nulls_is_still_an_amount_column():
+    frame = sch.rows_to_frame(
+        [{"billed_amount": None}, {"billed_amount": None}], sch.DOCUMENT_LINE
+    )
+    assert str(frame["billed_amount"].dtype) == "Int64"
+
+
+def test_a_frame_built_from_rows_can_be_written(store: ParquetStore):
+    rows = [
+        dict(line("L1", "M692", "2026-08", 100), billed_amount=None),
+        dict(line("L2", "M692", "2026-08", 200), billed_amount=60_000_000),
+    ]
+    store.write("document_line", sch.rows_to_frame(rows, sch.DOCUMENT_LINE))
+    read = store.read("document_line", scaled=True).sort_values("line_id")
+    assert read.iloc[0]["billed_amount"] is pd.NA
+    assert read.iloc[1]["billed_amount"] == 60_000_000
+
+
+# --------------------------------------------------------------------------
 # Shape
 # --------------------------------------------------------------------------
 

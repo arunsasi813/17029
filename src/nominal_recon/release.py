@@ -32,6 +32,7 @@ from typing import Any, Iterable
 
 import pandas as pd
 
+from . import schema as sch
 from .config import ReconConfig, Subnominal
 from .generation import GenerationResult
 from .intake import utc_now
@@ -399,7 +400,9 @@ class ReleaseManager:
                 ),
             )
             if lines:
-                self.store.write("exception_line", pd.DataFrame(lines))
+                self.store.write(
+                    "exception_line", sch.rows_to_frame(lines, sch.EXCEPTION_LINE)
+                )
             self._audit(
                 actor,
                 "RELEASE",
@@ -543,7 +546,9 @@ class ReleaseManager:
             for record in items.to_dict("records")
         ]
         with self.store.transaction(("exception_line", "audit_event")):
-            self.store.write("exception_line", pd.DataFrame(rows))
+            self.store.write(
+                "exception_line", sch.rows_to_frame(rows, sch.EXCEPTION_LINE)
+            )
             self._audit(
                 actor, "ADMIT_OPENING", "opening_item", subnominal_id,
                 subnominal_id, None, stamp,
