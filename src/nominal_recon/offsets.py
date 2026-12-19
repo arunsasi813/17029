@@ -823,16 +823,40 @@ class OffsetEngine:
         """Store proposals without moving any row (section 14 stage 7)."""
         if not proposals:
             return 0
-        rows = [p.as_row(self.cfg) for p in proposals]
-        self.store.write("offset_proposal", pd.DataFrame(rows))
-        return len(rows)
+        return self._store_proposals([p.as_row(self.cfg) for p in proposals])
 
     def reject(self, proposal: Proposal, *, actor: str, note: str) -> None:
         """Reject a proposal; the rows stay open."""
+        if not note or not str(note).strip():
+            raise OffsetError("rejecting a proposal needs a recorded reason")
         proposal.status = "Rejected"
         row = proposal.as_row(self.cfg)
         row.update({"decided_by": actor, "decided_at": utc_now(), "decision_note": note})
-        self.store.write("offset_proposal", pd.DataFrame([row]))
+        self._store_proposals([row])
+
+    def _store_proposals(self, rows: list[dict[str, Any]]) -> int:
+        """Write proposal rows so each proposal has exactly one current row.
+
+        A proposal is recorded when it is raised and written again when it is
+        decided.  Appending both would leave two rows under one proposal_id -
+        one Proposed, one Rejected, the first with no decision timestamp to
+        order them by - so "what is this proposal's status" would have two
+        answers.  The row for a proposal already stored is replaced.
+        """
+        if not rows:
+            return 0
+        incoming = pd.DataFrame(rows)
+        subnominals = sorted({str(v) for v in incoming["subnominal_id"]})
+        for subnominal_id in subnominals:
+            mine = incoming.loc[incoming["subnominal_id"] == subnominal_id]
+            existing = self.store.read(
+                "offset_proposal", filters=[("subnominal_id", "==", subnominal_id)]
+            )
+            if not existing.empty:
+                kept = existing.loc[~existing["proposal_id"].isin(set(mine["proposal_id"]))]
+                mine = pd.concat([kept, mine], ignore_index=True)
+            self.store.write("offset_proposal", mine, mode="replace_partitions")
+        return len(rows)
 
     # ------------------------------------------------------------------
     # Exchange Impact reporting

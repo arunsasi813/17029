@@ -136,7 +136,9 @@ def test_t01_opening_baseline_ties_and_original_rows_remain_auditable(
         declared_coverage_start=dt.date(2026, 7, 1),
         target_subnominal="M692",
     )
-    assert engine.releases.admit_opening("M692", actor="finance.lead") == 2
+    assert engine.releases.admit_opening(
+        "M692", actor="finance.lead", authorised=True
+    ) == 2
 
     # the original rows are still there, unchanged, beside the pool
     original = engine.store.read("opening_item", scaled=True)

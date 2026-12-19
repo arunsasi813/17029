@@ -473,13 +473,41 @@ class ReleaseManager:
             )
         return rows
 
-    def admit_opening(self, subnominal_id: str, *, actor: str) -> int:
-        """Admit the signed-off opening items to the pool (section 2.1)."""
+    def admit_opening(
+        self, subnominal_id: str, *, actor: str, authorised: bool = False
+    ) -> int:
+        """Admit the signed-off opening items to the pool (section 2.1).
+
+        Idempotent, and authorised like any other financial write.  The cutover
+        admission is a one-off that two operators, or a retried job, can easily
+        run twice; appending it again would double the opening balance, and the
+        roll-forward would then tie happily against the wrong baseline.  An
+        item already in the pool is skipped, and the count returned is of items
+        newly admitted.
+        """
+        if not authorised:
+            raise NotAuthorisedError(
+                f"{actor} may not admit the opening baseline for {subnominal_id}; "
+                "admitting it is a financial write and needs release authority"
+            )
         items = self.store.read(
             "opening_item", filters=[("subnominal_id", "==", subnominal_id)], scaled=True
         )
         if items.empty:
             return 0
+
+        existing = self.store.read(
+            "exception_line",
+            columns=["exception_line_id"],
+            filters=[("subnominal_id", "==", subnominal_id)],
+        )
+        already = set(existing["exception_line_id"]) if not existing.empty else set()
+        items = items.loc[
+            ~items["opening_item_id"].map(lambda v: f"OPEN:{v}").isin(already)
+        ]
+        if items.empty:
+            return 0
+
         stamp = utc_now()
         rows = [
             {
