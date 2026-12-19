@@ -322,6 +322,14 @@ def first_text(
     return [None] * len(frame), None
 
 
+#: A trailing clock time on an otherwise date-only field, with an optional
+#: timezone. Only this is removed; nothing else about the token is altered.
+_TIME_SUFFIX = re.compile(
+    r"[T ]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
+    re.IGNORECASE,
+)
+
+
 def parse_date(value: Any, formats: Sequence[str] = DATE_FORMATS) -> date | None:
     """Parse a date-only field under explicit format rules, never by guessing."""
     if value is None:
@@ -333,10 +341,10 @@ def parse_date(value: Any, formats: Sequence[str] = DATE_FORMATS) -> date | None
     token = str(value).strip()
     if token == "" or token.upper() in {"NULL", "N/A", "NA", "-"}:
         return None
-    if " " in token:
-        token = token.split(" ", 1)[0]
-    if "T" in token:
-        token = token.split("T", 1)[0]
+    # Strip a time component only where there demonstrably is one. Splitting
+    # on a bare "T" or space would cut "15-OCT-2026" down to "15-OC", which
+    # silently rejects every October date written DD-MON-YYYY.
+    token = _TIME_SUFFIX.sub("", token).strip()
     for fmt in formats:
         try:
             return datetime.strptime(token, fmt).date()
