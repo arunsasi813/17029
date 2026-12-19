@@ -1,295 +1,246 @@
 # Nominal 17029 reconciliation
 
-A Python reconciliation engine for general ledger nominal **17029**. It
-reconciles the ledger against its source/sub-ledger feed at two levels —
-**subnominal** (balance) and **document** (line item) — and keeps every
-backend dataset as **Parquet**.
+A Python reconciliation module for nominal **17029**, built to the Project 17029
+functional and technical specification. It reconciles at two levels:
 
-The design goal is a reconciliation that is *provable*, not merely indicative:
-for every subnominal and period, the signed reconciling items add back to the
-balance difference exactly. If they ever do not, the run says so and exits
-non-zero.
+- **Subnominal level** — the generated signed AED detail must equal the net OF
+  `Accounted Value` for the subnominal and period, **exactly**. There is no
+  release tolerance.
+- **Document level** — offsetting within the Exception Pool, within the same
+  document and the same subnominal.
+
+All backend data is stored as **Parquet**, partitioned, with money held as
+`decimal128`. No part of the engine uses binary floating point for an
+accounting decision.
+
+The specification also describes an HTML review application. That is a separate
+deliverable and is not part of this module; the module is driven by its Python
+API and its command line.
 
 ---
 
-## Quick start
+## What it does
+
+The drill-down the specification asks for is subnominal → source file or
+business batch → document → source line, and every generated line carries the
+lineage to walk back up it.
+
+**Nine processing stages** (specification section 14):
+
+| Stage | What happens |
+|---|---|
+| 1 Intake | Register a file version; hash it; hold, supersede or add a batch |
+| 2 Validate and stage | Parse, reject rows with reasons, stage to Parquet |
+| 3 OF control | Sum net OF `Accounted Value` before anything is joined |
+| 4 Generate | Five branches: SLP3209, CCD4009, IT Exchange, Manual Invoice, Spreadsheet |
+| 5 Invoice match | Walk the CCD ladder for each unresolved invoice |
+| 6 Independent control | Tie generated detail to the OF control, exactly |
+| 7 Propose | Derive offset proposals without moving anything |
+| 8 Publish | Release the period into the Exception Pool, atomically |
+| 9 Operate | Offsets, Exchange Impact, next-month tagging |
+
+### The subnominal tie
+
+Nothing is released unless the month ties to the cent. `release_tolerance_aed`
+is a read-only property that always returns zero, not a setting, so no
+configuration can introduce a tolerance by accident.
+
+### The CCD invoice ladder
+
+Current month → previous month → next month → older official files, newest
+first. The search stops when an invoice ties. A missing rung is **named**
+(`NEXT_CCD_NOT_AVAILABLE`) rather than substituted with a half-month interim
+file. Lines sharing an approved business key are collapsed to one — within a
+month and across the whole accumulated set, so a business row present in two
+monthly extracts is not counted twice.
+
+### Document-level offsetting
+
+Automatic offsetting is confined to the same document, the same normalised
+class, and a residual inside the configured level. Everything else needs an
+approver, and a special source (Spreadsheet, Manual, Receivables, anything
+classed `Others`) never auto-clears even at a zero residual. An `AUTO-`
+identifier is reserved for a clear with no human in it; a group a person
+approved is `MAN-`, however it was proposed.
+
+Clearing moves no money: the cleared lines keep their amounts for audit, and the
+residual becomes one open carry line. The pool's open balance is unchanged, and
+the residual is recorded as signed daily **Exchange Impact**, dated by the
+business day the offset actually happened in `Asia/Dubai` — not by the period it
+cleared.
+
+---
+
+## Install
 
 ```bash
-pip install -e ".[dev]"
-
-recon17029 validate                 # check the configuration
-recon17029 sample                   # write demo extracts into inbox/
-recon17029 ingest                   # CSV/Excel -> canonical Parquet
-recon17029 run --report             # reconcile, print, export
+pip install -e .
 ```
 
-`recon17029 run` prints the reconciliation statement, the subnominal position
-and the exception list. Everything it computed is also written to Parquet
-under `data/`, keyed by run id.
+Python 3.10+. Depends on pandas, pyarrow, PyYAML and openpyxl.
+
+## Use
+
+```bash
+# What is configured, and which decisions are still open
+recon17029 config
+recon17029 status
+
+# Register the month's inputs
+recon17029 register of_aug.txt     --type OF      --coverage-start 2026-08-01
+recon17029 register slp_aug.txt    --type SLP3209 --coverage-start 2026-08-01
+recon17029 register ccd_aug.csv    --type CCD4009 --coverage-start 2026-08-01
+recon17029 register it_aug.xlsx    --type IT_EXCHANGE --coverage-start 2026-08-01
+
+recon17029 manifest        # every version and its state
+recon17029 rejects         # rejected rows with their reasons
+
+# Compute, then release once the control passes
+recon17029 run M692 2026-08 --report
+recon17029 --actor finance.lead run M692 2026-08 --release --authorised
+
+# Where the subnominal stands
+recon17029 position M692 2026-08
+recon17029 pool M692
+recon17029 propose M692
+recon17029 impact M692
+
+# Next-month tagging over interim data
+recon17029 tag 2026-10
+```
+
+Exit codes: `0` the control passed, `1` a control failed or the run was blocked,
+`2` a usage error. A failed control never exits zero, so a scheduler cannot
+mistake it for success.
 
 From Python:
 
 ```python
-from nominal_recon import ParquetStore, ingest_all, load_config, run_reconciliation
+from nominal_recon import Engine
 
-cfg = load_config("config/nominal_17029.yaml")
-store = ParquetStore.from_config(cfg.storage)
-
-ingest_all(store, cfg)
-result = run_reconciliation(store, cfg, period_from="2026-01", period_to="2026-03")
-
-print(result.summary())
-print(result.subnominal_view())
-result.breaks.query("severity == 'HIGH'")
+engine = Engine.open("config/nominal_17029.yaml", actor="finance.lead")
+cycle = engine.run_cycle("M692", "2026-08", release=True, authorised=True)
+print(cycle.generation.tie_out.variance_scaled)   # 0, or it did not release
 ```
 
 ---
 
-## The two levels
+## Safe defaults
 
-### Subnominal level
+Specification section 22 names the behaviours that must ship disabled. They do:
 
-For every `(subnominal, period)` the engine compares the two balances, applies
-the tolerance for that subnominal and classifies the position as `BALANCED`,
-`WITHIN_TOLERANCE` or `BREAK`. It then decomposes the difference:
+| Setting | Ships as | Why |
+|---|---|---|
+| `thresholds.auto_offset_enabled` | `false` | No automatic clearing until an owner enables it |
+| `ccd.cross_month_enabled` | `false` | No cross-month accumulation without an approved rule |
+| `receivables_enabled` | `false` | The Receivables source is not yet agreed |
+| `release.corrections_enabled` | `false` | A released period is not replaced casually |
+| `thresholds.auto_offset_horizon` | `new_lines_only` | Automatic proposals do not reach back over history |
+| `release_tolerance_aed` | `0`, permanently | A property, not a setting |
 
-```
-difference = matched_residual + unmatched_gl - unmatched_source
-```
+Eight decisions the specification leaves open are listed rather than guessed;
+`recon17029 config` prints them with the section each comes from.
 
-and separately checks that the signed document breaks add back to the same
-number. What is left over is `proof_difference`, and `proof_ok` is true only
-when it is zero. A non-zero value means the document view and the balance view
-disagree — a data or engine integrity problem, not an accounting one — so the
-CLI exits with code `3`.
+## Reason codes
 
-### Document level
+Twenty-six codes, each with a description, a default severity and a next
+action. Twenty-two are the specification's own; four are marked
+`extension=True` so an extension beyond the specification is never mistaken for
+part of it. `BLOCK` stops a release, `WARN` does not, and the severity of any
+code can be overridden in configuration.
 
-Entries are matched line by line through a configurable ladder of stages,
-strictest first. Each stage only sees what earlier stages left unmatched, so
-an item is explained by the tightest rule that fits it and nothing is ever
-matched twice.
-
-The shipped ladder:
-
-| # | Stage | Keys | Cardinality |
-|---|-------|------|-------------|
-| 1 | `exact_ref_amount` | subnominal + reference + amount | 1:1 |
-| 2 | `ref_amount_tolerance` | subnominal + reference | 1:1 |
-| 3 | `document_amount` | subnominal + document no. + amount | 1:1 |
-| 4 | `ref_group_net` | subnominal + reference | m:m |
-| 5 | `counterparty_amount_window` | subnominal + counterparty + amount | 1:1 |
-| 6 | `amount_date_window` | subnominal + amount | 1:1 |
-| 7 | `ref_amount_difference` | subnominal + reference | 1:1 |
-
-Stage 4 handles the case where one ledger line faces several feed lines that
-net to it. Stage 7 deliberately pairs the two sides on reference whatever the
-amounts say, so a genuine disagreement is reported **once** as an amount
-difference rather than twice as a pair of one-sided items. It is last so it
-never pre-empts a tighter rule, and it never suppresses a break.
-
-Within a key bucket, candidates are preferred by smallest amount difference
-then smallest date gap, and taken greedily. Buckets whose cross product would
-exceed `MAX_PAIRS_PER_BUCKET` fall back to an ordered walk over both sides.
-
----
-
-## Break types
-
-| Type | Meaning |
-|------|---------|
-| `MISSING_IN_SOURCE` | On the ledger, nothing on the source side. |
-| `MISSING_IN_GL` | In the feed, never posted to the ledger. |
-| `AMOUNT_DIFFERENCE` | Matched, but the two sides disagree on the amount. |
-| `TIMING_DIFFERENCE` | Matched, but the legs fall in different periods. |
-| `SUBNOMINAL_MISMATCH` | On both sides under *different* subnominals. |
-| `DUPLICATE` | The same item twice on one side. |
-| `UNEXPLAINED` | A subnominal residual no document break accounts for. |
-
-Three further types are advisory controls raised at subnominal level with a
-`break_amount` of zero, so they appear in the exception list without
-disturbing the proof: `POSTING_TO_INACTIVE`, `EXPECTED_ZERO_BALANCE` and
-`UNKNOWN_SUBNOMINAL`.
-
-Every break carries ageing (`age_days`, `age_bucket`), a `severity` derived
-from value and age, the owning team from the subnominal reference data, and a
-plain-English `explanation`.
-
----
-
-## Money
-
-Float money cannot be compared with `==`. Amounts are converted to integer
-minor units (`amount_minor`) on ingest, rounded half away from zero as
-accountants expect, and **all matching is done on those integers**. Floats are
-only used for presentation and for tolerance arithmetic.
-
-Tolerances come in three flavours:
-
-- `amount_abs` — absolute, per document match
-- `amount_pct` — proportional, for large values; the wider of the two wins
-- `subnominal_abs` — per subnominal balance, overridable per subnominal
-
----
-
-## Parquet backend
-
-Everything the engine persists is Parquet. No database, no CSV, no pickle:
-CSV and Excel appear only as inbound extracts and as outbound human reports.
-
-```
-data/
-  entries/            period=/side=/part-*.parquet
-  recon_documents/    run_id=/part-*.parquet
-  recon_matches/      run_id=/part-*.parquet
-  recon_subnominal/   run_id=/part-*.parquet
-  recon_breaks/       run_id=/part-*.parquet
-  runs/               part-*.parquet
+```bash
+recon17029 reasons
 ```
 
-| Table | Grain |
-|-------|-------|
-| `entries` | One canonical ledger line. |
-| `recon_documents` | One row per line per run, with its match outcome. |
-| `recon_matches` | One row per matched set. |
-| `recon_subnominal` | One row per subnominal per period per run. |
-| `recon_breaks` | One row per reconciling item. |
-| `runs` | Run registry: scope, totals, timings, config fingerprint. |
+## Storage
 
-Every table has an explicit Arrow schema in `schema.py`, enforced on write:
-required columns may not be missing or null, unknown columns are dropped, and
-types are coerced from whatever the extract supplied. `recon17029 schema`
-prints the full data dictionary.
-
-Writes are staged into `data/.staging` and promoted with an atomic rename, so
-a crashed run cannot leave a half-written partition behind. Re-running a run id
-replaces its partition rather than appending to it, and `storage.retain_runs`
-prunes history automatically.
-
-### Why partition that way
-
-`entries` is partitioned by `period / side` because period range and side are
-the filters every run applies — `read_entries` pushes them down to the dataset
-so a monthly run never reads a year of data. The run outputs are partitioned by
-`run_id` so one run can be rewritten, read back or deleted on its own.
-
-Partition keys are deliberately string-typed. An integer key comes back from a
-bare `pandas.read_parquet` as a dictionary array that pandas cannot convert,
-and these files are meant to open in anything — pandas, Polars, DuckDB, Spark:
-
-```python
-import pandas as pd
-pd.read_parquet("data/entries")          # whole canonical store
-pd.read_parquet("data/recon_breaks")     # every break, every run
+```bash
+recon17029 tables     # 24 tables with their partitions
+recon17029 columns    # 413 columns, each described
 ```
 
-```sql
--- DuckDB, no Python at all
-SELECT subnominal, period, sum(break_amount)
-FROM 'data/recon_breaks/**/*.parquet'
-GROUP BY 1, 2;
-```
+Every partition key is a non-null string: an integer key reads back from a
+Parquet dataset as a dictionary array that pandas cannot convert. Writes are
+staged and promoted by atomic rename, and `store.transaction(tables)` rolls
+several tables back together, so a half-written release cannot be read as a
+whole one.
 
----
+### Money
 
-## Configuration
+Source text is parsed straight to `Decimal`, carried in memory as `int64`
+scaled by a declared power of ten, and stored as `decimal128`. A binary float
+reaching a monetary column is refused outright, in the schema and in the
+reports.
 
-Everything is driven from `config/nominal_17029.yaml` — feeds, column
-mappings, subnominal reference data, tolerances and the matching ladder. A new
-feed or a changed tolerance never needs a code change.
+A blank amount parses to `None`, never `0`, and displays as `Not supplied` —
+section 13 is explicit that a missing figure is not a zero.
 
-To point the engine at real extracts, change `sources[].path` and
-`sources[].column_map`. The left-hand side of `column_map` is a canonical
-column from `schema.ENTRIES`; the right-hand side is the column name in the
-file.
+A thousands separator is only stripped where the declared number format puts
+one. `1,23` under the default format is a rejection, not `123`: a source that
+writes a decimal comma would otherwise have its figures multiplied by a hundred.
 
-```yaml
-sources:
-  - name: "gl_17029"
-    side: "gl"                       # the ledger
-    format: "csv"                    # csv | tsv | excel | parquet
-    path: "inbox/gl/*.csv"
-    column_map:
-      subnominal: "SubAccount"
-      document_number: "DocNo"
-      posting_date: "PostingDate"
-      reference: "Reference"
-    amount_from_debit_credit:        # or map `amount` directly
-      debit: "DebitAmount"
-      credit: "CreditAmount"
-    filters:
-      nominal_in: ["17029"]
-      exclude_zero_amounts: true
-```
+## Concurrency
 
-Useful source options:
-
-- `sign: invert` — when the feed is held as the contra of the ledger
-- `reference_fallbacks` — canonical columns to fall back on for the match
-  reference when the primary one is blank
-- `subnominal_from` / `subnominal_regex` — derive the subnominal from another
-  column when the feed does not carry it
-- `filters` — `nominal_in`, `subnominal_in`, `subnominal_not_in`, `equals`,
-  `period_from`, `period_to`, `exclude_zero_amounts`, `exclude_reversals`
-
-Matching references are normalised before comparison: punctuation and
-whitespace removed, upper-cased, and zero padding stripped from in front of the
-numeric part — so the ledger's `PAY-000123` and the feed's `pay 123` meet as
-`PAY123`. References shorter than `reference_min_length` are blanked, so stubs
-like `0` or `-` never match each other.
-
-Several feeds may share a side. Reloading one feed replaces only its own rows
-in the periods it covers (`--mode replace_source`), leaving the other feed on
-that side untouched.
-
-### Fiscal calendar
-
-Periods default to calendar months derived from `posting_date`. If the entity
-is on a non-calendar fiscal calendar, map `period` (and optionally
-`fiscal_year`) from the feed and the engine will use those verbatim.
-
----
-
-## CLI
-
-| Command | What it does |
-|---------|--------------|
-| `validate` | Check the configuration and show what it declares. |
-| `schema [--table T]` | Print the Parquet data dictionary. |
-| `sample [--inbox DIR]` | Write demo extracts seeded with every break type. |
-| `ingest [--source S] [--mode M]` | Load feeds into the entry store. |
-| `run [--from P] [--to P] [--as-of D]` | Reconcile; `--report`, `--json`, `--fail-on-break`. |
-| `status` | Row counts, file counts and size per dataset. |
-| `runs` / `prune --keep N` | Run registry and history management. |
-| `subnominal [--breaks-only]` | Subnominal position for a stored run. |
-| `breaks [--type T] [--severity S] [--csv F]` | Filter the exception list. |
-| `documents [--unmatched]` | Line level detail for a stored run. |
-| `entries [--summary]` | What is in the canonical store. |
-| `report [--output DIR]` | Re-export a stored run to Excel/CSV. |
-
-Commands that read a run default to the latest; pass `--run` for an older one.
-
-Exit codes: `0` clean, `1` breaks exist (with `--fail-on-break`), `2` a
-configuration, ingest or scope error, `3` the proof failed.
+Mutable rows carry a `row_version`. A commit checks the versions it was
+proposed against and is refused with `StaleWriteError` if any has moved, so two
+reviewers deciding overlapping items produce exactly one financial commit. A
+proposal has exactly one current row, whatever its status.
 
 ---
 
 ## Tests
 
 ```bash
-python -m pytest -q        # 171 tests
+pytest
 ```
 
-The suite covers money rounding and reference normalisation, every matching
-stage and cardinality, the Parquet layout and write modes, break
-classification, and the CLI end to end. The central invariant — that the
-breaks add back to the difference — is asserted on hand-built cases, on the
-demo dataset and on randomised data across several seeds.
+244 tests. Among them the eighteen acceptance scenarios of specification
+section 20, in `tests/test_acceptance.py`, each named for the scenario it
+covers.
 
----
+Two of those are partly environmental. **T17** also needs a worker stopped
+mid-import and an approved backup restored; **T18** needs production-shaped
+volume with measured latency against agreed targets. What is testable here —
+that unreleased work is invisible, that a retry duplicates nothing, that a
+failed write publishes nothing, and that 2,000 lines clear exactly once each —
+is tested. The rest is a skipped test that says what the deployment's own
+acceptance run must cover, rather than a green tick for work nobody did.
 
-## Adapting this to another nominal
+## Layout
 
-Copy `config/nominal_17029.yaml`, change `nominal`, the sources and the
-subnominal list, and point `storage.root` somewhere of its own. Nothing in the
-engine is specific to 17029.
+```
+config/nominal_17029.yaml   Subnominals, thresholds, sources, open decisions
+src/nominal_recon/
+  money.py                  Exact fixed-point money; floats refused
+  reasons.py                The reason code register and findings
+  schema.py                 24 Parquet tables, every column described
+  config.py                 Configuration and the safe defaults
+  storage.py                The Parquet store, versions and transactions
+  parsers/                  The eight source parsers
+  intake.py                 File versions, duplicates, upload safety
+  fx.py                     Approved monthly rates; no nearby-month fallback
+  ccd_match.py              The invoice ladder
+  generation.py             The five branches and the OF tie-out
+  offsets.py                Offsetting, approval routing, Exchange Impact
+  release.py                Release, roll-forward, the running position
+  tagging.py                Next-month document tagging
+  engine.py                 The nine-stage cycle
+  report.py                 Thirteen review and control reports
+  cli.py                    The command line
+tests/                      244 tests, including T01-T18
+```
+
+## Scope
+
+Only the **Exception** subnominal workflow is implemented, because only that
+workflow is specified. A **Credit** subnominal is configured and listed but is
+never routed through the Exception engine (rule CRD-01); asking the generator
+for one is refused.
+
+The specification proposes PostgreSQL for the shared multi-user workflow state
+alongside partitioned Parquet for the data. This module stores everything in
+Parquet, as asked. Optimistic concurrency and atomic multi-table writes are
+implemented here; a deployment serving many concurrent reviewers through the
+HTML application would still want the shared workflow store section 9
+describes, and `storage.py` says so where it matters.
