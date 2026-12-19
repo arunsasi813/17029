@@ -73,13 +73,29 @@ cleared.
 
 ## Install
 
+**A standalone executable** — nothing to install, Python included:
+
+| Platform | Download |
+|---|---|
+| Windows x64 | [recon17029-windows-x64.exe](https://github.com/arunsasi813/17029/releases/download/v0.2.0/recon17029-windows-x64.exe) |
+| Linux x64 | [recon17029-linux-x64](https://github.com/arunsasi813/17029/releases/download/v0.2.0/recon17029-linux-x64) |
+
+Both are built by [CI](.github/workflows/build-executable.yml) on their own
+platform — PyInstaller cannot cross-build — and each is published only after
+the full test suite and a real reconciliation cycle have run against the
+frozen binary. Releases: https://github.com/arunsasi813/17029/releases
+
+**Or as a Python package:**
+
 ```bash
 pip install -e .
 ```
 
-Python 3.10+. Depends on pandas, pyarrow, PyYAML and openpyxl.
+Python 3.10+. Depends on pandas, pyarrow, numpy, PyYAML and openpyxl.
 
 ## Use
+
+On Windows, `recon17029` below is `recon17029-windows-x64.exe`.
 
 ```bash
 # What is configured, and which decisions are still open
@@ -94,6 +110,9 @@ recon17029 register it_aug.xlsx    --type IT_EXCHANGE --coverage-start 2026-08-0
 
 recon17029 manifest        # every version and its state
 recon17029 rejects         # rejected rows with their reasons
+
+# Sign off the cutover baseline before releasing the cutover month
+recon17029 admit-opening M692 --authorised
 
 # Compute, then release once the control passes
 recon17029 run M692 2026-08 --report
@@ -195,7 +214,7 @@ proposal has exactly one current row, whatever its status.
 pytest
 ```
 
-248 tests. Among them the eighteen acceptance scenarios of specification
+252 tests. Among them the eighteen acceptance scenarios of specification
 section 20, in `tests/test_acceptance.py`, each named for the scenario it
 covers.
 
@@ -211,6 +230,8 @@ acceptance run must cover, rather than a green tick for work nobody did.
 
 ```
 config/nominal_17029.yaml   Subnominals, thresholds, sources, open decisions
+.github/workflows/          Builds the executables and publishes the release
+packaging/                  The PyInstaller build and its smoke test
 src/nominal_recon/
   money.py                  Exact fixed-point money; floats refused
   reasons.py                The reason code register and findings
@@ -228,7 +249,7 @@ src/nominal_recon/
   engine.py                 The nine-stage cycle
   report.py                 Thirteen review and control reports
   cli.py                    The command line
-tests/                      248 tests, including T01-T18
+tests/                      252 tests, including T01-T18
 ```
 
 ## Scope
