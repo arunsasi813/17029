@@ -1,0 +1,176 @@
+# ---------------------------------------------------------------------------
+# Reconciliation configuration for nominal 17029
+#
+# Everything the engine does is driven from this file: feeds, subnominal
+# reference data, tolerances and the matching ladder.  Re-point `sources[].path`
+# and `sources[].column_map` at your real extracts and nothing else needs to
+# change.
+# ---------------------------------------------------------------------------
+
+nominal: "17029"
+nominal_name: "Payroll control account"
+base_currency: "GBP"
+gl_label: "General Ledger"
+source_label: "Payroll sub-ledger"
+
+storage:
+  root: "data"          # every backend table is Parquet under here
+  compression: "zstd"
+  row_group_size: 128000
+  retain_runs: 24       # keep the 24 most recent runs, prune the rest
+
+tolerances:
+  amount_abs: 0.01      # per document match, in base currency
+  amount_pct: 0.0       # widen for large values, e.g. 0.0001 = 1bp
+  subnominal_abs: 1.00  # per subnominal balance
+  date_window_days: 5   # default posting-date window for date-based stages
+
+aging:
+  buckets: [30, 60, 90, 180]
+  high_severity_days: 90
+  high_severity_amount: 10000.0
+
+reporting:
+  output_dir: "reports"
+  write_excel: true
+  write_csv: true
+  top_breaks: 100
+
+# ---------------------------------------------------------------------------
+# Source feeds.  `side: gl` is the ledger, `side: source` is what it is
+# reconciled against.  Several feeds may share a side.
+# ---------------------------------------------------------------------------
+sources:
+  - name: "gl_17029"
+    side: "gl"
+    system: "General Ledger"
+    format: "csv"
+    path: "inbox/gl/*.csv"
+    column_map:
+      company_code: "CompanyCode"
+      nominal: "GLAccount"
+      subnominal: "SubAccount"
+      document_number: "DocNo"
+      document_line: "LineNo"
+      document_type: "DocType"
+      document_date: "DocDate"
+      posting_date: "PostingDate"
+      period: "Period"
+      currency: "Currency"
+      reference: "Reference"
+      description: "Narrative"
+      counterparty: "Partner"
+    amount_from_debit_credit:
+      debit: "DebitAmount"
+      credit: "CreditAmount"
+    reference_fallbacks: ["document_number"]
+    filters:
+      nominal_in: ["17029"]
+      exclude_zero_amounts: true
+
+  - name: "payroll_feed"
+    side: "source"
+    system: "Payroll sub-ledger"
+    format: "csv"
+    path: "inbox/subledger/*.csv"
+    sign: "as_is"       # use "invert" when the feed is held as the contra
+    column_map:
+      company_code: "entity"
+      nominal: "nominal"
+      subnominal: "sub_nominal"
+      document_number: "source_doc"
+      document_line: "line"
+      document_date: "doc_date"
+      posting_date: "value_date"
+      currency: "ccy"
+      amount: "amount"
+      reference: "our_ref"
+      description: "description"
+      counterparty: "counterparty"
+    reference_fallbacks: ["document_number"]
+    filters:
+      nominal_in: ["17029"]
+      exclude_zero_amounts: true
+
+# ---------------------------------------------------------------------------
+# Subnominal reference data.  Drives names, ownership and per-subnominal
+# tolerance, and lets the engine flag postings to subnominals it does not know.
+# ---------------------------------------------------------------------------
+subnominals:
+  - code: "17029.100"
+    name: "Salaries clearing"
+    owner: "Payroll Accounting"
+  - code: "17029.200"
+    name: "Pension clearing"
+    owner: "Payroll Accounting"
+  - code: "17029.300"
+    name: "PAYE and NI clearing"
+    owner: "Tax Reporting"
+    tolerance: 0.50
+  - code: "17029.400"
+    name: "Employee expenses clearing"
+    owner: "Accounts Payable"
+  - code: "17029.900"
+    name: "Unallocated payroll suspense"
+    owner: "Financial Control"
+    expect_zero: true
+  - code: "17029.950"
+    name: "Legacy payroll clearing (closed)"
+    owner: "Financial Control"
+    active: false
+
+# ---------------------------------------------------------------------------
+# Matching ladder, strictest first.  A line is explained by the tightest rule
+# that fits it; later stages only see what earlier ones left behind.
+#
+# Available keys: subnominal, match_ref, amount_minor, abs_amount_minor,
+# document_number, period, fiscal_year, currency, counterparty, company_code,
+# document_type, posting_date.
+# ---------------------------------------------------------------------------
+matching:
+  reference_strip_chars: " -/.,:;#*"
+  reference_strip_leading_zeros: true
+  reference_uppercase: true
+  reference_min_length: 3
+  stages:
+    - name: "exact_ref_amount"
+      keys: ["subnominal", "match_ref", "amount_minor"]
+      cardinality: "one_to_one"
+      amount_tolerance: 0.0
+      description: "Same subnominal, same reference, identical amount."
+
+    - name: "ref_amount_tolerance"
+      keys: ["subnominal", "match_ref"]
+      cardinality: "one_to_one"
+      description: "Same reference, amount inside tolerance."
+
+    - name: "document_amount"
+      keys: ["subnominal", "document_number", "amount_minor"]
+      cardinality: "one_to_one"
+      description: "Same document number and amount where references differ."
+
+    - name: "ref_group_net"
+      keys: ["subnominal", "match_ref"]
+      cardinality: "many_to_many"
+      description: "A reference bucket that nets off across both sides."
+
+    - name: "counterparty_amount_window"
+      keys: ["subnominal", "counterparty", "amount_minor"]
+      cardinality: "one_to_one"
+      date_window_days: 5
+      description: "No usable reference: same counterparty and amount, close dates."
+
+    - name: "amount_date_window"
+      keys: ["subnominal", "amount_minor"]
+      cardinality: "one_to_one"
+      date_window_days: 3
+      description: "Last resort: identical amount within a tight date window."
+
+    # Pairs the two sides up on reference whatever the amounts say, so a genuine
+    # disagreement is reported once as an amount difference rather than twice as
+    # a pair of one sided items.  Keep this last: it never suppresses a break.
+    - name: "ref_amount_difference"
+      keys: ["subnominal", "match_ref"]
+      cardinality: "one_to_one"
+      allow_any_amount: true
+      description: "Same reference on both sides, amounts disagree: raise one amount difference."

@@ -1,0 +1,20 @@
+# Parquet backend and generated output are rebuilt from the source extracts.
+data/
+reports/
+inbox/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
