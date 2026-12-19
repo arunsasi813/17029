@@ -359,6 +359,7 @@ def test_the_rollforward_reproduces_the_specs_illustration(engine, fixtures, cfg
               "AED", "")],
         ),
         source_type="OPENING", declared_coverage_start=dt.date(2026, 7, 1),
+        on_conflict="supersede",
     )
     engine.releases.admit_opening("M692", actor="finance.lead", authorised=True)
 
@@ -481,10 +482,78 @@ def test_admitting_the_opening_baseline_needs_authority(engine, fixtures):
               "AED", "")],
         ),
         source_type="OPENING", declared_coverage_start=dt.date(2026, 7, 1),
+        on_conflict="supersede",
     )
     with pytest.raises(ReleaseNotAuthorised):
         engine.releases.admit_opening("M692", actor="viewer")
     assert engine.store.count("exception_line") == 0
+
+
+def test_the_cutover_month_cannot_release_before_its_baseline_is_admitted(
+    engine, fixtures, cfg
+):
+    """Section 2.1: the baseline is struck at the cutover.
+
+    Releasing first would leave the month in the pool with no opening balance
+    beneath it, and the roll-forward would read as though the subnominal had
+    started from nothing.  The gate is at publish time, not after it.
+    """
+    engine.intake.register(
+        fixtures.opening(
+            "opening_real.xlsx",
+            [("M692", "DOCZ", "2026-06", "600.00", "600.00", "Sale", "SLP3209",
+              "AED", "")],
+        ),
+        source_type="OPENING", declared_coverage_start=dt.date(2026, 7, 1),
+        on_conflict="supersede",
+    )
+    simple_month(engine, fixtures, AUG, "-200.00")
+    result = engine.generator.generate("M692", AUG)
+    assert result.tied                                   # the month itself is fine
+
+    with pytest.raises(ReleaseError, match="FILE_REQUIRED"):
+        engine.releases.release(result, actor="finance.lead", authorised=True)
+    assert engine.store.count("period_release") == 0
+    refusal = engine.releases.preflight(
+        result, actor="finance.lead", authorised=True
+    )[0]
+    assert "have not been admitted" in refusal.message
+
+    engine.releases.admit_opening("M692", actor="finance.lead", authorised=True)
+    released = engine.releases.release(result, actor="finance.lead", authorised=True)
+    assert released.release_id
+    position = engine.position("M692", AUG)
+    assert position.opening_scaled == 60_000             # the baseline is beneath it
+
+
+def test_a_baseline_of_nothing_counts_only_when_it_is_signed_off(
+    engine, fixtures, cfg
+):
+    """An absent baseline is not a baseline of zero.
+
+    The engine fixture signs off an empty one, so August releases.  Strip the
+    accepted opening file and the same month is refused, because nobody has
+    stated that there was nothing outstanding at cutover.
+    """
+    simple_month(engine, fixtures, AUG, "-200.00")
+    assert engine.releases.preflight(
+        engine.generator.generate("M692", AUG), actor="finance.lead", authorised=True
+    ) == []
+
+    engine.store.drop("source_file")
+    refusals = engine.releases.preflight(
+        engine.generator.generate("M692", AUG), actor="finance.lead", authorised=True
+    )
+    assert [f.code for f in refusals] == ["FILE_REQUIRED"]
+    assert "signed off" in refusals[0].message
+
+
+def test_a_period_before_the_cutover_needs_no_baseline(engine, fixtures, cfg):
+    """The gate applies at and after the cutover, not before it."""
+    cfg.subnominals[0].cutover_period = "2026-12"
+    engine.store.drop("source_file")
+    assert engine.releases._baseline_gap(cfg.subnominals[0], AUG) is None
+    assert engine.releases._baseline_gap(cfg.subnominals[0], "2026-12") is not None
 
 
 def test_an_opening_baseline_is_admitted_once(engine, fixtures):
@@ -495,6 +564,7 @@ def test_an_opening_baseline_is_admitted_once(engine, fixtures):
               "AED", "")],
         ),
         source_type="OPENING", declared_coverage_start=dt.date(2026, 7, 1),
+        on_conflict="supersede",
     )
     assert engine.releases.admit_opening(
         "M692", actor="finance.lead", authorised=True

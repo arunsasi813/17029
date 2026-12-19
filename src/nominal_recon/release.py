@@ -221,6 +221,69 @@ class ReleaseManager:
     # Releasing
     # ------------------------------------------------------------------
 
+    def _baseline_gap(self, subnominal: Subnominal, period: str) -> Finding | None:
+        """Whether the cutover baseline still has to be admitted.
+
+        An *accepted* opening file with no rows is a signed-off baseline of
+        nothing, which is a different thing from no baseline at all - the
+        distinction this module holds everywhere else between missing and zero.
+        So the gate asks whether the file was accepted, not whether rows exist,
+        and then whether any rows it did carry have reached the pool.
+        """
+        cutover = subnominal.cutover_period
+        if not cutover or period < cutover:
+            return None
+
+        accepted = self.store.read(
+            "source_file", filters=[("source_type", "==", "OPENING")]
+        )
+        if not accepted.empty:
+            accepted = accepted.loc[
+                (accepted["state"] == "Accepted")
+                & (accepted["generation"] == "Official")
+            ]
+        if accepted.empty:
+            return self._finding(
+                "FILE_REQUIRED",
+                f"{subnominal.code} has a cutover period of {cutover} but no opening "
+                "baseline has been accepted; a baseline of nothing must be supplied "
+                "and signed off explicitly, because an absent baseline is not a "
+                "baseline of zero",
+                subnominal.code,
+                period,
+                {"cutover_period": cutover},
+            )
+
+        items = self.store.read(
+            "opening_item",
+            columns=["opening_item_id"],
+            filters=[("subnominal_id", "==", subnominal.code)],
+        )
+        if items.empty:
+            return None
+
+        pool = self.store.read(
+            "exception_line",
+            columns=["exception_line_id"],
+            filters=[("subnominal_id", "==", subnominal.code)],
+        )
+        admitted = set(pool["exception_line_id"]) if not pool.empty else set()
+        waiting = [
+            str(v) for v in items["opening_item_id"] if f"OPEN:{v}" not in admitted
+        ]
+        if not waiting:
+            return None
+        return self._finding(
+            "FILE_REQUIRED",
+            f"{len(waiting)} signed-off opening item(s) for {subnominal.code} have not "
+            f"been admitted to the pool, and {period} is at or after the cutover "
+            f"{cutover}; releasing first would leave the month with no opening balance "
+            "beneath it",
+            subnominal.code,
+            period,
+            {"cutover_period": cutover, "waiting": len(waiting)},
+        )
+
     def preflight(
         self, result: GenerationResult, *, actor: str, authorised: bool
     ) -> list[Finding]:
@@ -275,6 +338,17 @@ class ReleaseManager:
                     {"lines": 0},
                 )
             )
+
+        # Section 2.1: the baseline is struck at the cutover, so a period at or
+        # after it has no meaningful running position until the signed-off
+        # opening items are in the pool.  This was previously reported only by
+        # running_position - after the release had already happened - which is
+        # too late to stop anything: the month would sit in the pool with no
+        # opening balance beneath it and the roll-forward would read as if the
+        # subnominal had started from nothing.
+        baseline = self._baseline_gap(subnominal, result.period)
+        if baseline is not None:
+            findings.append(baseline)
 
         if self.cfg.release.require_closing_control:
             control, present = self._closing_control(subnominal.code, result.period)

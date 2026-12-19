@@ -155,5 +155,20 @@ def cfg(tmp_path: Path):
 
 
 @pytest.fixture
-def engine(cfg) -> Engine:
-    return Engine(cfg, actor="test.actor")
+def engine(cfg, fixtures) -> Engine:
+    """An engine whose cutover baseline has been signed off as empty.
+
+    The configuration sets a cutover period, and a period at or after the
+    cutover may not be released until the signed-off opening baseline is in the
+    pool.  A baseline of nothing is a real answer - a subnominal can have had
+    nothing outstanding at cutover - but it has to be stated, because an absent
+    baseline is not a baseline of zero.  So every test starts from an accepted,
+    empty one; a test that wants real opening items supersedes it.
+    """
+    engine = Engine(cfg, actor="test.actor")
+    engine.intake.register(
+        fixtures.opening("opening_empty.xlsx", []),
+        source_type="OPENING",
+        declared_coverage_start=dt.date(2026, 7, 1),
+    )
+    return engine

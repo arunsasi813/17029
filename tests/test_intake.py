@@ -218,7 +218,8 @@ def test_an_oversized_upload_is_refused_before_it_is_parsed(engine, fixtures):
     engine.intake.max_bytes = 10
     with pytest.raises(IntakeError, match="larger|size|bytes"):
         register_of(engine, fixtures, "of.txt", [of_row("-100.00")])
-    assert engine.store.count("source_file") == 0
+    manifest = engine.intake.manifest()
+    assert "OF" not in set(manifest["source_type"])      # never reached the manifest
 
 
 def test_a_workbook_carrying_a_macro_project_is_refused(engine, tmp_path):
@@ -278,9 +279,10 @@ def test_the_original_bytes_are_preserved_under_their_hash(engine, fixtures):
 def test_the_manifest_lists_every_version_with_its_state(engine, fixtures):
     register_of(engine, fixtures, "of.txt", [of_row("-100.00")])
     register_of(engine, fixtures, "of_v2.txt", [of_row("-200.00")])
-    manifest = engine.intake.manifest()
-    assert len(manifest) == 2
-    assert set(manifest["state"]) == {"Accepted", "Uploaded"}
+    of_versions = engine.intake.manifest()
+    of_versions = of_versions.loc[of_versions["source_type"] == "OF"]
+    assert len(of_versions) == 2
+    assert set(of_versions["state"]) == {"Accepted", "Uploaded"}
 
 
 def test_the_required_inputs_are_named_when_they_are_absent(engine, fixtures):

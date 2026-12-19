@@ -100,6 +100,16 @@ def build_parser() -> argparse.ArgumentParser:
     seq.add_argument("--release", action="store_true")
     seq.add_argument("--authorised", action="store_true")
 
+    opening = sub.add_parser(
+        "admit-opening", help="admit the signed-off opening baseline to the pool"
+    )
+    opening.add_argument("subnominal")
+    opening.add_argument(
+        "--authorised",
+        action="store_true",
+        help="confirm release authority; admitting the baseline is a financial write",
+    )
+
     position = sub.add_parser("position", help="report the running balance")
     position.add_argument("subnominal")
     position.add_argument("period")
@@ -277,6 +287,23 @@ def _dispatch(args: argparse.Namespace, engine: Engine) -> int:
                   "a failed period stops the ones behind it for this subnominal only")
             failed = True
         return EXIT_CONTROL_FAILED if failed else EXIT_OK
+
+    if args.command == "admit-opening":
+        try:
+            admitted = engine.releases.admit_opening(
+                args.subnominal, actor=args.actor, authorised=args.authorised
+            )
+        except ReleaseError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONTROL_FAILED
+        if admitted:
+            print(f"admitted {admitted} opening item(s) for {args.subnominal}")
+        else:
+            print(
+                f"nothing to admit for {args.subnominal}: the baseline is already in "
+                "the pool, or no opening items were imported"
+            )
+        return EXIT_OK
 
     if args.command == "position":
         position = engine.position(args.subnominal, args.period)

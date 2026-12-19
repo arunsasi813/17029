@@ -1,0 +1,128 @@
+name: Build executable
+
+# A Windows executable cannot be cross-built from Linux: PyInstaller freezes
+# whatever interpreter and libraries it is run against, so a Windows binary
+# needs a Windows runner.  This workflow builds one, smoke-tests it, and
+# attaches it to a release so it can be downloaded without a GitHub login.
+
+on:
+  push:
+    branches: ["claude/**", main, master]
+    paths:
+      - "packaging/**"
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/build-executable.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows
+            binary: recon17029.exe
+            asset: recon17029-windows-x64.exe
+          - os: ubuntu-latest
+            label: linux
+            binary: recon17029
+            asset: recon17029-linux-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the module and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          python -m pip install pyinstaller==6.22.3
+
+      - name: Run the test suite
+        run: |
+          python -m pip install pytest
+          python -m pytest tests -q
+        env:
+          PYTHONPATH: src
+
+      - name: Freeze the command line
+        working-directory: packaging
+        run: python -m PyInstaller --clean --noconfirm recon17029.spec
+
+      - name: Smoke test the executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="packaging/dist/${{ matrix.binary }}"
+          "$BIN" --version
+          "$BIN" --config config/nominal_17029.yaml tables | head -3
+          "$BIN" --config config/nominal_17029.yaml reasons | head -3
+          # A real cycle, not just the metadata commands: parse, stage Parquet,
+          # tie out exactly and write the reports.
+          python packaging/smoke_cycle.py "$BIN"
+
+      - name: Rename for release
+        shell: bash
+        run: |
+          mkdir -p upload
+          cp "packaging/dist/${{ matrix.binary }}" "upload/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: upload/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Read the version
+        id: version
+        run: |
+          echo "value=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          ls -la assets
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "recon17029 $TAG" \
+              --notes "Standalone builds of the nominal 17029 reconciliation command line.
+
+          Each binary bundles Python, pandas, pyarrow and openpyxl, so nothing
+          needs installing. Download one, then supply your own configuration:
+
+              recon17029-windows-x64.exe --config nominal_17029.yaml status
+
+          The shipped \`config/nominal_17029.yaml\` is bundled read-only as a
+          starting point. Subnominals, account codes and thresholds are site
+          specific, so point \`--config\` at your own file.
+
+          Built from \`${{ github.sha }}\`. Every build runs the full test
+          suite and a real reconciliation cycle before it is published."
+          fi
+          gh release upload "$TAG" assets/* --clobber
