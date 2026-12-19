@@ -211,6 +211,16 @@ class Generator:
     ) -> GenerationResult:
         """Compute a draft for one subnominal and period."""
         subnominal = self._eligible_subnominal(subnominal_id)
+        if subnominal.cutover_period and period < subnominal.cutover_period:
+            # Section 2: the baseline starts at the cutover, and history before
+            # it is represented by the signed-off opening items, not recomputed.
+            # Generating an earlier month would produce a second, unreviewed
+            # account of a period the baseline already settles.
+            raise GenerationError(
+                f"{subnominal.code}: {period} is before the cutover period "
+                f"{subnominal.cutover_period}; history before the cutover is the "
+                "signed-off opening baseline and is not regenerated"
+            )
         run = run_id or f"RUN-{subnominal.code}-{period}-{uuid.uuid4().hex[:8]}"
         allowed = None if eligible_file_ids is None else set(eligible_file_ids)
 
@@ -309,9 +319,16 @@ class Generator:
                 )
             )
 
-        result.source_file_ids = sorted(
-            {str(v) for v in lines["source_file_id"]} if not lines.empty else set()
-        )
+        # Every input the run read, not only the files the generated lines came
+        # from.  The OF extract defines the control the month is tied against,
+        # and a month explained entirely by SLP would otherwise not list it: the
+        # release's idempotency key is built from this set, so a corrected OF
+        # file would key identically to the one it corrects and the re-release
+        # would be mistaken for a repeat of the first.
+        read_from = {str(v) for v in lines["source_file_id"]} if not lines.empty else set()
+        if not of.empty:
+            read_from |= {str(v) for v in of["source_file_id"]}
+        result.source_file_ids = sorted(read_from)
         return result
 
     # ------------------------------------------------------------------
