@@ -212,6 +212,49 @@ class ReleasePolicy:
 
 
 @dataclass
+class OfDerived:
+    """The OF-derived Manual Invoice and Spreadsheet branches (section 3).
+
+    These were hard-coded predicates in the legacy query.  Section 3 says to
+    rebuild them as explicit, configured branches rather than copying the
+    pasted query, so each predicate is declared here.
+    """
+
+    #: Manual Invoice: OF rows whose Document Seq Name is not one of these...
+    manual_seq_exclusions: list[str] = field(
+        default_factory=lambda: ["RAPPSC", "RAPPSI"]
+    )
+    #: ...and whose Batch Source is not one of these.
+    manual_batch_exclusions: list[str] = field(default_factory=lambda: ["RAPID"])
+    #: Spreadsheet: OF rows whose Batch Source equals this.
+    spreadsheet_batch_source: str = "Spreadsheet"
+    #: Section 3: *"Do not create both a Manual Invoice and Spreadsheet
+    #: contribution for the same OF amount unless a documented rule justifies
+    #: it."*  A Spreadsheet row satisfies the Manual Invoice predicate too, so
+    #: one branch has to own it. The more specific rule owns it by default,
+    #: the amount is counted once, and the overlap is always reported.
+    overlap_owner: Literal["spreadsheet", "manual_invoice"] = "spreadsheet"
+    #: Safe default: count the amount once and report. Set to "block" to
+    #: refuse the run until Finance documents which branch owns the rows.
+    overlap_action: Literal["count_once", "block"] = "count_once"
+    #: Section 3: the Spreadsheet branch substitutes RC as a candidate
+    #: document. Whether RC is a usable document identifier is open, so it is
+    #: recorded with its origin and never silently treated as a ticket.
+    spreadsheet_document_from_rc: bool = True
+    #: Section 5 and 3: Manual, Spreadsheet and Receivables classes must never
+    #: be auto-cleared.
+    approval_required_sources: list[str] = field(
+        default_factory=lambda: ["MANUAL_INVOICE", "SPREADSHEET", "RECEIVABLES"]
+    )
+
+    def __post_init__(self) -> None:
+        if self.overlap_owner not in ("spreadsheet", "manual_invoice"):
+            raise ConfigError("of_derived.overlap_owner must be spreadsheet or manual_invoice")
+        if self.overlap_action not in ("count_once", "block"):
+            raise ConfigError("of_derived.overlap_action must be count_once or block")
+
+
+@dataclass
 class SourceSlot:
     """One configured input slot."""
 
@@ -267,6 +310,7 @@ class ReconConfig:
     subnominals: list[Subnominal] = field(default_factory=list)
     thresholds: Thresholds = field(default_factory=Thresholds)
     ccd: CcdPolicy = field(default_factory=CcdPolicy)
+    of_derived: OfDerived = field(default_factory=OfDerived)
     release: ReleasePolicy = field(default_factory=ReleasePolicy)
     sources: list[SourceSlot] = field(default_factory=list)
     storage: StorageConfig = field(default_factory=StorageConfig)
@@ -479,6 +523,24 @@ class ReconConfig:
             )
         items.append(
             {
+                "decision": "Manual Invoice and Spreadsheet overlap",
+                "spec": "3",
+                "state": f"Overlapping OF rows are owned by {self.of_derived.overlap_owner} "
+                f"and the amount is counted once ({self.of_derived.overlap_action}); "
+                "which branch should own them is not documented.",
+            }
+        )
+        if self.of_derived.spreadsheet_document_from_rc:
+            items.append(
+                {
+                    "decision": "Reconciliation Code as a document identifier",
+                    "spec": "3",
+                    "state": "The Spreadsheet branch records RC as a candidate document "
+                    "with its origin; whether RC is a usable ticket is unvalidated.",
+                }
+            )
+        items.append(
+            {
                 "decision": "Unresolved ticket detail at release",
                 "spec": "11.2",
                 "state": f"Treated as {self.release.unresolved_documents.upper()}.",
@@ -520,6 +582,7 @@ def from_dict(raw: dict[str, Any], *, config_path: str | None = None) -> ReconCo
         subnominals=[_build(Subnominal, s) for s in raw.get("subnominals") or []],
         thresholds=_build(Thresholds, raw.get("thresholds")),
         ccd=_build(CcdPolicy, raw.get("ccd")),
+        of_derived=_build(OfDerived, raw.get("of_derived")),
         release=_build(ReleasePolicy, raw.get("release")),
         sources=[_build(SourceSlot, s) for s in raw.get("sources") or []],
         storage=_build(StorageConfig, raw.get("storage")),

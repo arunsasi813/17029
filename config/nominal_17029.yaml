@@ -79,6 +79,22 @@ ccd:
     - "payment_ref"
 
 # ---------------------------------------------------------------------------
+# The OF-derived branches (section 3)
+#
+# These were hard-coded predicates in the legacy query. A Spreadsheet row also
+# satisfies the Manual Invoice predicate, so one branch owns it, the amount is
+# counted once, and the overlap is always reported as MANUAL_SPREADSHEET_OVERLAP.
+# ---------------------------------------------------------------------------
+of_derived:
+  manual_seq_exclusions: ["RAPPSC", "RAPPSI"]
+  manual_batch_exclusions: ["RAPID"]
+  spreadsheet_batch_source: "Spreadsheet"
+  overlap_owner: "spreadsheet"
+  overlap_action: "count_once"     # set to "block" to refuse until documented
+  spreadsheet_document_from_rc: true
+  approval_required_sources: ["MANUAL_INVOICE", "SPREADSHEET", "RECEIVABLES"]
+
+# ---------------------------------------------------------------------------
 # Release policy (sections 2.5, 2.6, 11.2 and 14)
 #
 # There is no release tolerance to configure: it is permanently zero.
