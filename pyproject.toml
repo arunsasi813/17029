@@ -14,11 +14,17 @@ dependencies = [
     "pyarrow>=14.0",
     "numpy>=1.24",
     "PyYAML>=6.0",
+    # Not optional: five of the eight source parsers read .xlsx - IT Exchange,
+    # FX rates, Receivables, the opening baseline and the closing control - so
+    # without it most of the required monthly inputs cannot be read at all.
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
-excel = ["openpyxl>=3.1"]
-dev = ["pytest>=7.4", "openpyxl>=3.1"]
+# Kept so an existing "nominal-recon[excel]" install still resolves; openpyxl
+# is now a hard requirement and this adds nothing.
+excel = []
+dev = ["pytest>=7.4"]
 
 [project.scripts]
 recon17029 = "nominal_recon.cli:main"

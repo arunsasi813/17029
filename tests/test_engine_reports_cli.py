@@ -359,6 +359,44 @@ def test_the_installed_entry_point_runs(tmp_path):
     assert "OF_VARIANCE" in result.stdout
 
 
+def test_every_module_the_package_imports_is_a_declared_dependency():
+    """A clean install must be able to read the monthly inputs.
+
+    openpyxl was declared as an optional extra, so `pip install .` produced an
+    installation that could not parse .xlsx at all - and five of the eight
+    source parsers read .xlsx.  A development machine with it already present
+    never notices.
+    """
+    import ast
+    import sys
+
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    declared = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0].lower()
+
+    #: Import name -> distribution name, where they differ.
+    distributions = {"yaml": "pyyaml"}
+    imported: set[str] = set()
+    for path in (REPO / "src" / "nominal_recon").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+
+    third_party = {
+        name for name in imported
+        if name not in sys.stdlib_module_names
+        and name != "nominal_recon"
+    }
+    assert third_party, "nothing was scanned"
+    missing = sorted(
+        name for name in third_party
+        if distributions.get(name, name) not in declared
+    )
+    assert not missing, f"imported but not declared as dependencies: {missing}"
+
+
 def test_the_package_exposes_its_version_and_entry_points():
     assert __version__
     from nominal_recon import Engine, ParquetStore, ReconConfig, load_config
