@@ -313,6 +313,36 @@ def test_the_cli_lists_the_tables_and_the_reasons(cfg, capsys):
     assert "OF_VARIANCE" in out and "BLOCK" in out
 
 
+def test_no_command_prints_the_help_rather_than_an_argument_error(capsys):
+    """A double-clicked executable gets no chance to type a command, so a bare
+    invocation must say what the commands are, not refuse the empty one."""
+    assert main([]) == EXIT_USAGE
+    out = capsys.readouterr().out
+    assert "usage: recon17029" in out
+    assert "admit-opening" in out                  # the commands are listed
+    assert "a month, start to finish" in out       # and how to use them
+    assert "exit codes" in out
+    assert "the following arguments are required" not in out
+
+
+def test_a_scripted_run_is_never_paused_for_a_keypress(monkeypatch, capsys):
+    """The pause exists for Explorer, and must not hang anything scripted."""
+    import builtins
+
+    from nominal_recon import cli as cli_module
+
+    def refuse(*args, **kwargs):  # pragma: no cover - reached only on failure
+        raise AssertionError("a scripted run waited for a keypress")
+
+    monkeypatch.setattr(builtins, "input", refuse)
+    assert main([]) == EXIT_USAGE
+
+    # Not frozen, so the console is the caller's whatever the platform.
+    monkeypatch.setattr(cli_module.sys, "platform", "win32", raising=False)
+    assert cli_module._own_console() is False
+    assert main([]) == EXIT_USAGE
+
+
 def test_an_unknown_subcommand_is_a_usage_error(cfg, capsys):
     with pytest.raises(SystemExit) as raised:
         run_cli("not-a-command", cfg=cfg.config_path)

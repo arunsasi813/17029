@@ -30,6 +30,39 @@ EXIT_OK = 0
 EXIT_CONTROL_FAILED = 1
 EXIT_USAGE = 2
 
+EXAMPLES = """\
+a month, start to finish:
+
+  recon17029 -c nominal_17029.yaml config
+      check the configuration loads, and see which decisions are still open
+
+  recon17029 -c nominal_17029.yaml register of_aug.txt --type OF \\
+      --coverage-start 2026-08-01
+      register each input: OF, SLP3209, CCD4009, IT_EXCHANGE, FX_RATE,
+      OPENING, CLOSING, RECEIVABLES
+
+  recon17029 -c nominal_17029.yaml admit-opening M692 --authorised
+      admit the signed-off opening baseline, once, before the cutover month
+
+  recon17029 -c nominal_17029.yaml run M692 2026-08 --report
+      compute the month and write the reports, without releasing
+
+  recon17029 -c nominal_17029.yaml --actor you run M692 2026-08 \\
+      --release --authorised
+      release it, once the month ties to the cent
+
+  recon17029 -c nominal_17029.yaml position M692 2026-08
+      the running balance against the independent closing control
+
+exit codes:
+  0  the control passed
+  1  a control failed, or the run was blocked; nothing was published
+  2  the command line or the configuration could not be used
+
+the configuration is yours to supply: subnominals, account codes and
+thresholds are site specific. Start from config/nominal_17029.yaml.
+"""
+
 
 def _print_findings(findings: Sequence[Any], indent: str = "  ") -> None:
     for finding in findings:
@@ -55,11 +88,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recon17029",
         description="Project 17029 reconciliation: subnominal and document level.",
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("-c", "--config", default=None, help="configuration file")
     parser.add_argument("--actor", default="cli", help="who is running this command")
-    sub = parser.add_subparsers(dest="command", required=True)
+    # Not required: running the tool with no arguments at all is how someone
+    # finds out what it does - above all a double-clicked executable, which
+    # gets no chance to type one - so that prints the help instead of a bare
+    # "the following arguments are required: command".
+    sub = parser.add_subparsers(dest="command", required=False)
 
     show = sub.add_parser("config", help="load a configuration and report its state")
     show.add_argument("--json", action="store_true")
@@ -130,9 +169,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _own_console() -> bool:
+    """True where this process opened the console it is printing to.
+
+    A frozen executable started from Explorer gets a console of its own, which
+    closes the moment the process exits - so the help it just printed is never
+    read.  Started from a shell the console belongs to the shell, and pausing
+    would hang anything scripted, so the two cases are told apart rather than
+    guessed at: on Windows the console's process list holds exactly this
+    process when it was double-clicked.
+    """
+    if not getattr(sys, "frozen", False) or sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        buffer = (ctypes.c_uint * 8)()
+        count = ctypes.windll.kernel32.GetConsoleProcessList(buffer, 8)
+    except Exception:  # pragma: no cover - not Windows, or no console at all
+        return False
+    return count == 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command is None:
+        parser.print_help()
+        if _own_console():  # pragma: no cover - Explorer only
+            print()
+            try:
+                input("Press Enter to close this window. ")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        return EXIT_USAGE
 
     # -- commands that need no store -----------------------------------
     if args.command == "tables":

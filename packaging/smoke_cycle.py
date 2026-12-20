@@ -72,6 +72,20 @@ def main(binary: str) -> int:
         )
         book.save(work / "opening.xlsx")
 
+        # A bare invocation must print the help: this is what someone who
+        # double-clicks the executable sees, and it is the whole of what they
+        # see, so it has to tell them what to do next.
+        bare = subprocess.run(
+            [executable], capture_output=True, text=True, cwd=work, timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+        if bare.returncode != 2 or "a month, start to finish" not in bare.stdout:
+            print(
+                f"a bare invocation did not print the help "
+                f"(exit {bare.returncode}):\n{bare.stdout}\n{bare.stderr}"
+            )
+            return 1
+
         def run(*args: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 [executable, "-c", str(work / "conf.yaml"), *args],
