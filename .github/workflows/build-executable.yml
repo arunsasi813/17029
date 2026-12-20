@@ -110,6 +110,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --target "${{ github.sha }}" \
+              --latest \
               --title "recon17029 $TAG" \
               --notes "Standalone builds of the nominal 17029 reconciliation command line.
 
@@ -126,3 +127,6 @@ jobs:
           suite and a real reconciliation cycle before it is published."
           fi
           gh release upload "$TAG" assets/* --clobber
+          # The README links releases/latest/download, so whichever path was
+          # taken above, this tag has to be the one that serves them.
+          gh release edit "$TAG" --latest

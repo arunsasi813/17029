@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nominal-recon"
-version = "0.2.0"
+version = "0.2.1"
 description = "Project 17029 reconciliation module: subnominal and document level, Parquet backend."
 readme = "README.md"
 requires-python = ">=3.10"

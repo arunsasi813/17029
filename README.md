@@ -77,8 +77,8 @@ cleared.
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [recon17029-windows-x64.exe](https://github.com/arunsasi813/17029/releases/download/v0.2.0/recon17029-windows-x64.exe) |
-| Linux x64 | [recon17029-linux-x64](https://github.com/arunsasi813/17029/releases/download/v0.2.0/recon17029-linux-x64) |
+| Windows x64 | [recon17029-windows-x64.exe](https://github.com/arunsasi813/17029/releases/latest/download/recon17029-windows-x64.exe) |
+| Linux x64 | [recon17029-linux-x64](https://github.com/arunsasi813/17029/releases/latest/download/recon17029-linux-x64) |
 
 Both are built by [CI](.github/workflows/build-executable.yml) on their own
 platform — PyInstaller cannot cross-build — and each is published only after
